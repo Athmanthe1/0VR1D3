@@ -1,0 +1,13 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/exec-core",
+    "crates/windows-backend",
+    "crates/planner",
+    "src-tauri",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"

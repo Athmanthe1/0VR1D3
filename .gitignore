@@ -1,0 +1,23 @@
+# Rust / Cargo
+/target/
+
+# Node / Frontend
+/node_modules/
+/dist/
+/dist-ssr/
+
+# Tauri generated schemas
+/src-tauri/gen/
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# Logs & local overrides
+*.log
+*.local
+
+# OS / Editor junk
+.DS_Store
+Thumbs.db

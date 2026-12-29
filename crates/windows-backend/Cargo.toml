@@ -1,0 +1,10 @@
+[package]
+name = "windows-backend"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+
+[target.'cfg(windows)'.dependencies]
+# Win32 crates will be added here in later milestones via `cargo add --target x86_64-pc-windows-msvc`.
