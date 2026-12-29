@@ -44,8 +44,12 @@ impl Connector {
     pub fn with_base_urls(overrides: &HashMap<Provider, String>) -> Result<Self, ConnectorError> {
         ensure_rustls_provider();
         let client = Client::builder()
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(30))
+            .connect_timeout(Duration::from_secs(15))
+            .timeout(Duration::from_secs(90))
+            .tcp_keepalive(Duration::from_secs(30))
+            .http2_keep_alive_interval(Some(Duration::from_secs(20)))
+            .http2_keep_alive_while_idle(true)
+            .pool_idle_timeout(Duration::from_secs(30))
             .build()
             .map_err(|e| {
                 ConnectorError::Network(format!("failed to initialize HTTP client: {e}"))
@@ -195,8 +199,9 @@ impl Connector {
 
 /// Synchronous `exec_core::engine::Planner` backed by primary + optional fallback provider.
 ///
-/// Automatically falls back from `primary` to `backup` only on `RateLimited`,
-/// without repeating any executed action (planning is side-effect-free).
+/// Automatically falls back from `primary` to `backup` on `RateLimited` or `Network`
+/// (timeout / transient outage), without repeating any executed action (planning is
+/// side-effect-free).
 pub struct MultiProviderPlanner {
     connector: Connector,
     primary: ProviderTarget,
@@ -230,7 +235,7 @@ impl Planner for MultiProviderPlanner {
             .block_on(self.connector.plan_outline(&self.primary, goal, screen));
         match res {
             Ok(lines) => lines,
-            Err(ConnectorError::RateLimited { .. }) => {
+            Err(ConnectorError::RateLimited { .. } | ConnectorError::Network(_)) => {
                 if let Some(ref backup) = self.backup {
                     self.runtime
                         .block_on(self.connector.plan_outline(backup, goal, screen))
@@ -249,18 +254,13 @@ impl Planner for MultiProviderPlanner {
             .block_on(self.connector.plan_next_action(&self.primary, turn))
         {
             Ok(action) => Ok(action),
-            Err(ConnectorError::RateLimited { .. }) => {
+            Err(err @ (ConnectorError::RateLimited { .. } | ConnectorError::Network(_))) => {
                 if let Some(ref backup) = self.backup {
                     self.runtime
                         .block_on(self.connector.plan_next_action(backup, turn))
                         .map_err(|e| e.to_string())
                 } else {
-                    Err(ConnectorError::RateLimited {
-                        provider: self.primary.provider,
-                        retry_after_secs: None,
-                        message: "rate limited and no backup provider configured".into(),
-                    }
-                    .to_string())
+                    Err(format!("{err} (no backup provider configured)"))
                 }
             }
             Err(err) => Err(err.to_string()),

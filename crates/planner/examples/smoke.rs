@@ -7,10 +7,15 @@
 use exec_core::engine::Turn;
 use exec_core::types::{Element, Mode, Snapshot};
 use planner::{ApiKey, Connector, ConnectorError, Provider, ProviderTarget};
+use std::time::Instant;
 
 fn is_retryable_model_error(err: &ConnectorError) -> bool {
     match err {
         ConnectorError::ModelUnavailable { .. } => true,
+        ConnectorError::Network(msg) => {
+            let lower = msg.to_lowercase();
+            lower.contains("timeout") || lower.contains("timed out")
+        }
         ConnectorError::BadResponse(msg) => {
             msg.contains("HTTP 400")
                 && (msg.contains("Interactions API") || msg.to_lowercase().contains("not support"))
@@ -78,9 +83,14 @@ fn main() {
 
         // 1. Live model list (print first 10 filtered IDs)
         print!("[TEST] {provider} list_models ... ");
+        let t0 = Instant::now();
         let models = match rt.block_on(conn.list_models(provider, &api_key)) {
             Ok(list) if !list.is_empty() => {
-                println!("PASS ({} usable models)", list.len());
+                println!(
+                    "PASS ({} usable models, {:.2}s)",
+                    list.len(),
+                    t0.elapsed().as_secs_f32()
+                );
                 println!("       First {} models:", list.len().min(10));
                 for (idx, m) in list.iter().take(10).enumerate() {
                     println!("         {}. {}", idx + 1, m.id);
@@ -88,33 +98,40 @@ fn main() {
                 list
             }
             Ok(_) => {
-                println!("FAIL (0 usable models returned)");
+                println!(
+                    "FAIL (0 usable models returned, {:.2}s)",
+                    t0.elapsed().as_secs_f32()
+                );
                 all_ok = false;
                 continue;
             }
             Err(e) => {
-                println!("FAIL -> {e}");
+                println!("FAIL ({:.2}s) -> {e}", t0.elapsed().as_secs_f32());
                 all_ok = false;
                 continue;
             }
         };
 
-        // 2. Live chat_once (fall back to next listed model on 400 unsupported API, 404, or limit:0 429)
+        // 2. Live chat_once (fall back up to 5 models on 400 unsupported API, 404, limit:0 429, or timeout)
         let mut chosen_model: Option<String> = None;
         for m in models.iter().take(5) {
             print!("[TEST] {provider} chat_once ({}) ... ", m.id);
+            let t1 = Instant::now();
             match rt.block_on(conn.chat_once(provider, &m.id, &api_key, "Reply with exactly: OK")) {
                 Ok(reply) => {
                     let snippet: String = reply.trim().chars().take(80).collect();
-                    println!("PASS -> {snippet:?}");
+                    println!("PASS ({:.2}s) -> {snippet:?}", t1.elapsed().as_secs_f32());
                     chosen_model = Some(m.id.clone());
                     break;
                 }
                 Err(e) if is_retryable_model_error(&e) => {
-                    println!("SKIP ({e}); trying next listed model");
+                    println!(
+                        "SKIP ({:.2}s) -> {e}; trying next listed model",
+                        t1.elapsed().as_secs_f32()
+                    );
                 }
                 Err(e) => {
-                    println!("FAIL -> {e}");
+                    println!("FAIL ({:.2}s) -> {e}", t1.elapsed().as_secs_f32());
                     all_ok = false;
                     break;
                 }
@@ -139,10 +156,11 @@ fn main() {
                 image: None,
             };
             print!("[TEST] {provider} plan_next_action ({model_id}) ... ");
+            let t2 = Instant::now();
             match rt.block_on(conn.plan_next_action(&target, &turn)) {
-                Ok(action) => println!("PASS -> {action:?}"),
+                Ok(action) => println!("PASS ({:.2}s) -> {action:?}", t2.elapsed().as_secs_f32()),
                 Err(e) => {
-                    println!("FAIL -> {e}");
+                    println!("FAIL ({:.2}s) -> {e}", t2.elapsed().as_secs_f32());
                     all_ok = false;
                 }
             }
@@ -150,15 +168,27 @@ fn main() {
 
         // 4. Intentionally invalid key check
         print!("[TEST] {provider} invalid key ... ");
+        let t3 = Instant::now();
         let bad_key = ApiKey::new("invalid-key-smoke-test-00000");
         match rt.block_on(conn.test_key(provider, &bad_key)) {
-            Err(ConnectorError::InvalidKey(msg)) => println!("PASS -> InvalidKey: {msg}"),
+            Err(ConnectorError::InvalidKey(msg)) => {
+                println!(
+                    "PASS ({:.2}s) -> InvalidKey: {msg}",
+                    t3.elapsed().as_secs_f32()
+                );
+            }
             Err(other) => {
-                println!("WARN -> expected InvalidKey, got: {other}");
+                println!(
+                    "WARN ({:.2}s) -> expected InvalidKey, got: {other}",
+                    t3.elapsed().as_secs_f32()
+                );
                 all_ok = false;
             }
             Ok(n) => {
-                println!("FAIL -> expected InvalidKey, got Ok({n})");
+                println!(
+                    "FAIL ({:.2}s) -> expected InvalidKey, got Ok({n})",
+                    t3.elapsed().as_secs_f32()
+                );
                 all_ok = false;
             }
         }

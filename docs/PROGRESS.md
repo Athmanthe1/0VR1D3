@@ -156,5 +156,19 @@
 - **`crates/planner/src/tests.rs`:** Added `gemini_429_limit_zero_maps_to_model_unavailable_while_normal_429_stays_rate_limited` and `gemini_ranks_free_tier_fast_families_ahead_of_paid_reasoning_tiers`.
 - **Verification:** `cargo fmt --all -- --check` PASS, `cargo clippy --workspace --all-targets -- -D warnings` PASS (0 warnings), `cargo test --workspace` PASS (`exec-core`: 13, `planner`: 13, `windows-backend`: 2, `ovr1d3`/doc-tests: 0).
 
+### Gemini 4 Thinking, Timeouts, Thought-Part Filtering & Reqwest Root Causes (Step 3 follow-up)
+- **Live smoke status:** Groq 100% PASS; Gemini `list_models` & `invalid key` PASS, but `gemini-4-helium` timed out / errored at 30s without showing the underlying `reqwest` source chain.
+- **`crates/planner/src/connector.rs`:**
+  - Configured `connect_timeout(15s)`, `timeout(90s)`, `tcp_keepalive(30s)`, `http2_keep_alive_interval(20s)`, `http2_keep_alive_while_idle(true)`, and `pool_idle_timeout(30s)`.
+  - Extended `MultiProviderPlanner` (`outline` and `next_action`) to fall back from primary to backup on `ConnectorError::Network` as well as `RateLimited`.
+- **`crates/planner/src/providers.rs`:**
+  - Added `format_error_chain` + `format_reqwest_cause` tagging `[timeout]`, `[connect]`, `[request]` and walking `std::error::Error::source()` with `scrub_secret`.
+  - Added `send_with_stale_retry` to retry once on stale-connection / closed-stream transport errors (never on timeouts or after actions).
+  - For Gemini 4 models (`gemini-4-*` or `gemini-helium`), sets `generationConfig.thinkingConfig = { "thinkingLevel": "low" }`, omits `temperature`, and sets `maxOutputTokens: 2048` (retrying once without `thinkingConfig` if HTTP 400 rejects it).
+  - Filtered out any response part with `"thought": true` before reading `text` or `functionCall`.
+- **`crates/planner/examples/smoke.rs`:** Prints elapsed time on each test step and retries up to 5 candidates on `ModelUnavailable`, unsupported-API HTTP 400, or timeout errors (logging full root cause).
+- **`crates/planner/src/tests.rs`:** Added 4 tests (`reqwest_root_cause_includes_tags_and_source_chain_and_scrubs_secret`, `gemini_4_payload_sets_low_thinking_omits_temperature_and_sets_output_cap`, `gemini_parser_skips_thought_parts_for_text_and_tool_calls`, `multi_provider_planner_falls_back_on_primary_network_failure`).
+- **Verification:** `cargo fmt --all -- --check` PASS, `cargo clippy --workspace --all-targets -- -D warnings` PASS (0 warnings), `cargo test --workspace` PASS (`exec-core`: 13, `planner`: 17, `windows-backend`: 2, `ovr1d3`/doc-tests: 0).
+
 ### Next Milestone
 - **Step 4:** `windows-backend` `observe()` + `DryRun` & `Guide` (Spec M1–M2) — after user re-runs the Gemini smoke test and verifies Windows CI build for Step 3.

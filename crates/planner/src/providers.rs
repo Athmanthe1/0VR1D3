@@ -139,8 +139,120 @@ fn map_http_error(
     ConnectorError::BadResponse(format!("{provider} HTTP {}: {message}", status.as_u16()))
 }
 
+pub(crate) fn format_error_chain(err: &(dyn std::error::Error + 'static)) -> String {
+    let mut parts = vec![err.to_string()];
+    let mut current = err.source();
+    while let Some(src) = current {
+        let s = src.to_string();
+        if !s.is_empty() && parts.last().map(String::as_str) != Some(s.as_str()) {
+            parts.push(s);
+        }
+        current = src.source();
+    }
+    parts.join(" -> ")
+}
+
+pub(crate) fn format_reqwest_cause(err: &reqwest::Error, api_key: &ApiKey) -> String {
+    let mut tags = Vec::new();
+    if err.is_timeout() {
+        tags.push("timeout");
+    }
+    if err.is_connect() {
+        tags.push("connect");
+    }
+    if err.is_request() {
+        tags.push("request");
+    }
+    let chain = format_error_chain(err);
+    let combined = if tags.is_empty() {
+        chain
+    } else {
+        format!("[{}] {}", tags.join(","), chain)
+    };
+    scrub_secret(&combined, api_key)
+}
+
+fn is_stale_connection_error(err: &reqwest::Error) -> bool {
+    if err.is_timeout() || err.is_connect() {
+        return false;
+    }
+    let chain = format_error_chain(err).to_lowercase();
+    chain.contains("connection closed")
+        || chain.contains("closed before message completed")
+        || chain.contains("incomplete message")
+        || chain.contains("broken pipe")
+        || chain.contains("connection reset")
+        || chain.contains("reset by peer")
+        || chain.contains("stream closed")
+        || chain.contains("goaway")
+        || chain.contains("unexpected eof")
+        || chain.contains("channel closed")
+}
+
 fn map_reqwest_error(err: reqwest::Error, api_key: &ApiKey) -> ConnectorError {
-    ConnectorError::Network(scrub_secret(&err.to_string(), api_key))
+    ConnectorError::Network(format_reqwest_cause(&err, api_key))
+}
+
+async fn send_with_stale_retry<F>(
+    build: F,
+    api_key: &ApiKey,
+) -> Result<(StatusCode, Option<String>, String), ConnectorError>
+where
+    F: Fn() -> reqwest::RequestBuilder,
+{
+    for attempt in 0..2 {
+        match build().send().await {
+            Ok(resp) => {
+                let status = resp.status();
+                let retry_after = resp
+                    .headers()
+                    .get(reqwest::header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string);
+                match resp.text().await {
+                    Ok(body) => return Ok((status, retry_after, body)),
+                    Err(err) if attempt == 0 && is_stale_connection_error(&err) => continue,
+                    Err(err) => return Err(map_reqwest_error(err, api_key)),
+                }
+            }
+            Err(err) if attempt == 0 && is_stale_connection_error(&err) => continue,
+            Err(err) => return Err(map_reqwest_error(err, api_key)),
+        }
+    }
+    Err(ConnectorError::Network(
+        "request failed after stale-connection retry".into(),
+    ))
+}
+
+fn is_gemini_4_model(model_id: &str) -> bool {
+    let lower = model_id.to_lowercase();
+    lower.starts_with("gemini-4-") || lower == "gemini-helium"
+}
+
+fn apply_gemini_generation_config(payload: &mut Value, model_id: &str) {
+    if is_gemini_4_model(model_id) {
+        // Omit temperature (let Gemini 4 use native default) and keep thinking low
+        // with enough output tokens so thought tokens never starve the reply/tool call.
+        payload["generationConfig"] = json!({
+            "thinkingConfig": { "thinkingLevel": "low" },
+            "maxOutputTokens": 2048
+        });
+    }
+}
+
+fn is_thinking_config_400(err: &ConnectorError) -> bool {
+    match err {
+        ConnectorError::BadResponse(msg) => {
+            let lower = msg.to_lowercase();
+            lower.contains("http 400")
+                && (lower.contains("thinkingconfig") || lower.contains("thinkinglevel"))
+        }
+        _ => false,
+    }
+}
+
+fn is_thought_part(part: &Value) -> bool {
+    part.get("thought").and_then(Value::as_bool) == Some(true)
 }
 
 fn normalize_gemini_model_id(raw: &str) -> String {
@@ -307,22 +419,11 @@ impl ProviderBackend for GeminiBackend {
         Box::pin(async move {
             ensure_non_empty_key(api_key)?;
             let url = format!("{}/models?pageSize=200", self.base_url);
-            let resp = client
-                .get(&url)
-                .header("x-goog-api-key", api_key.expose())
-                .send()
-                .await
-                .map_err(|e| map_reqwest_error(e, api_key))?;
-            let status = resp.status();
-            let retry_after = resp
-                .headers()
-                .get(reqwest::header::RETRY_AFTER)
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_string);
-            let body = resp
-                .text()
-                .await
-                .map_err(|e| map_reqwest_error(e, api_key))?;
+            let (status, retry_after, body) = send_with_stale_retry(
+                || client.get(&url).header("x-goog-api-key", api_key.expose()),
+                api_key,
+            )
+            .await?;
             if !status.is_success() {
                 return Err(map_http_error(
                     Provider::Gemini,
@@ -399,6 +500,7 @@ impl ProviderBackend for GeminiBackend {
                     "parts": [{ "text": sys }]
                 });
             }
+            apply_gemini_generation_config(&mut payload, &model_id);
             let val = post_gemini(client, &url, api_key, &payload).await?;
             let text = extract_gemini_text(&val).ok_or_else(|| {
                 ConnectorError::BadResponse("Gemini response contained no text output".into())
@@ -430,7 +532,7 @@ impl ProviderBackend for GeminiBackend {
             if let Some(note) = req.reminder {
                 parts.push(json!({ "text": note }));
             }
-            let payload = json!({
+            let mut payload = json!({
                 "systemInstruction": {
                     "parts": [{ "text": req.system }]
                 },
@@ -445,6 +547,7 @@ impl ProviderBackend for GeminiBackend {
                     }
                 }
             });
+            apply_gemini_generation_config(&mut payload, &model_id);
             let val = post_gemini(client, &url, api_key, &payload).await?;
             let mut tool_calls = Vec::new();
             if let Some(resp_parts) = val
@@ -456,6 +559,9 @@ impl ProviderBackend for GeminiBackend {
                 .and_then(Value::as_array)
             {
                 for part in resp_parts {
+                    if is_thought_part(part) {
+                        continue;
+                    }
                     if let Some(fc) = part.get("functionCall") {
                         if let Some(name) = fc.get("name").and_then(Value::as_str) {
                             let args = fc.get("args").cloned().unwrap_or_else(|| json!({}));
@@ -475,29 +581,22 @@ impl ProviderBackend for GeminiBackend {
     }
 }
 
-async fn post_gemini(
+async fn post_gemini_once(
     client: &Client,
     url: &str,
     api_key: &ApiKey,
     payload: &Value,
 ) -> Result<Value, ConnectorError> {
-    let resp = client
-        .post(url)
-        .header("x-goog-api-key", api_key.expose())
-        .json(payload)
-        .send()
-        .await
-        .map_err(|e| map_reqwest_error(e, api_key))?;
-    let status = resp.status();
-    let retry_after = resp
-        .headers()
-        .get(reqwest::header::RETRY_AFTER)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
-    let body = resp
-        .text()
-        .await
-        .map_err(|e| map_reqwest_error(e, api_key))?;
+    let (status, retry_after, body) = send_with_stale_retry(
+        || {
+            client
+                .post(url)
+                .header("x-goog-api-key", api_key.expose())
+                .json(payload)
+        },
+        api_key,
+    )
+    .await?;
     if !status.is_success() {
         return Err(map_http_error(
             Provider::Gemini,
@@ -511,6 +610,28 @@ async fn post_gemini(
         .map_err(|e| ConnectorError::BadResponse(format!("invalid Gemini JSON: {e}")))
 }
 
+async fn post_gemini(
+    client: &Client,
+    url: &str,
+    api_key: &ApiKey,
+    payload: &Value,
+) -> Result<Value, ConnectorError> {
+    match post_gemini_once(client, url, api_key, payload).await {
+        Ok(val) => Ok(val),
+        Err(err) if is_thinking_config_400(&err) => {
+            let mut fallback = payload.clone();
+            if let Some(cfg) = fallback
+                .get_mut("generationConfig")
+                .and_then(Value::as_object_mut)
+            {
+                cfg.remove("thinkingConfig");
+            }
+            post_gemini_once(client, url, api_key, &fallback).await
+        }
+        Err(err) => Err(err),
+    }
+}
+
 fn extract_gemini_text(val: &Value) -> Option<String> {
     let parts = val
         .get("candidates")
@@ -521,6 +642,7 @@ fn extract_gemini_text(val: &Value) -> Option<String> {
         .as_array()?;
     let joined: Vec<&str> = parts
         .iter()
+        .filter(|p| !is_thought_part(p))
         .filter_map(|p| p.get("text").and_then(Value::as_str))
         .collect();
     if joined.is_empty() {
@@ -554,22 +676,9 @@ impl ProviderBackend for OpenAiCompatBackend {
         Box::pin(async move {
             ensure_non_empty_key(api_key)?;
             let url = format!("{}/models", self.base_url);
-            let resp = client
-                .get(&url)
-                .bearer_auth(api_key.expose())
-                .send()
-                .await
-                .map_err(|e| map_reqwest_error(e, api_key))?;
-            let status = resp.status();
-            let retry_after = resp
-                .headers()
-                .get(reqwest::header::RETRY_AFTER)
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_string);
-            let body = resp
-                .text()
-                .await
-                .map_err(|e| map_reqwest_error(e, api_key))?;
+            let (status, retry_after, body) =
+                send_with_stale_retry(|| client.get(&url).bearer_auth(api_key.expose()), api_key)
+                    .await?;
             if !status.is_success() {
                 return Err(map_http_error(
                     self.provider,
@@ -737,23 +846,11 @@ async fn post_openai(
     api_key: &ApiKey,
     payload: &Value,
 ) -> Result<Value, ConnectorError> {
-    let resp = client
-        .post(url)
-        .bearer_auth(api_key.expose())
-        .json(payload)
-        .send()
-        .await
-        .map_err(|e| map_reqwest_error(e, api_key))?;
-    let status = resp.status();
-    let retry_after = resp
-        .headers()
-        .get(reqwest::header::RETRY_AFTER)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
-    let body = resp
-        .text()
-        .await
-        .map_err(|e| map_reqwest_error(e, api_key))?;
+    let (status, retry_after, body) = send_with_stale_retry(
+        || client.post(url).bearer_auth(api_key.expose()).json(payload),
+        api_key,
+    )
+    .await?;
     if !status.is_success() {
         return Err(map_http_error(
             provider,

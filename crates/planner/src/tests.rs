@@ -5,6 +5,7 @@ use crate::prompt::{
     format_user_message, gemini_tools_json, max_user_message_chars, openai_tools_json,
     parse_action, TOOL_NAMES,
 };
+use crate::providers::{format_error_chain, format_reqwest_cause};
 use crate::types::{ApiKey, ConnectorError, Provider, ProviderTarget};
 use exec_core::engine::{Planner, Turn};
 use exec_core::types::{Action, Direction, Element, Mode, Snapshot};
@@ -891,5 +892,246 @@ fn gemini_ranks_free_tier_fast_families_ahead_of_paid_reasoning_tiers() {
             "gemini-4-argon",
             "gemini-3.5-flash-lite"
         ]
+    );
+}
+
+#[test]
+fn reqwest_root_cause_includes_tags_and_source_chain_and_scrubs_secret() {
+    #[derive(Debug)]
+    struct Inner(&'static str);
+    impl std::fmt::Display for Inner {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(self.0)
+        }
+    }
+    impl std::error::Error for Inner {}
+
+    #[derive(Debug)]
+    struct Outer(Inner);
+    impl std::fmt::Display for Outer {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("outer send error")
+        }
+    }
+    impl std::error::Error for Outer {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            Some(&self.0)
+        }
+    }
+
+    let chain = format_error_chain(&Outer(Inner("tls handshake failed")));
+    assert_eq!(chain, "outer send error -> tls handshake failed");
+
+    // Verify real reqwest timeout tag + secret scrubbing.
+    let secret = "AIzaSecretNeverPrintInNetworkErr";
+    let srv_hang = {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        thread::spawn(move || {
+            if let Ok((_stream, _)) = listener.accept() {
+                thread::sleep(std::time::Duration::from_millis(300));
+            }
+        });
+        format!("http://{addr}")
+    };
+    let err = rt().block_on(async {
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_millis(50))
+            .build()
+            .unwrap();
+        client
+            .get(format!("{srv_hang}/{secret}"))
+            .send()
+            .await
+            .unwrap_err()
+    });
+    let formatted = format_reqwest_cause(&err, &ApiKey::new(secret));
+    assert!(
+        formatted.contains("[timeout"),
+        "expected timeout tag in {formatted:?}"
+    );
+    assert!(
+        !formatted.contains(secret),
+        "secret leaked into {formatted:?}"
+    );
+}
+
+#[test]
+fn gemini_4_payload_sets_low_thinking_omits_temperature_and_sets_output_cap() {
+    let srv = MockServer::start(vec![
+        MockResponse::json(
+            200,
+            "OK",
+            json!({ "candidates": [{ "content": { "parts": [{ "text": "OK" }] } }] }),
+        ),
+        MockResponse::json(
+            200,
+            "OK",
+            json!({
+                "candidates": [{
+                    "content": {
+                        "parts": [{ "functionCall": { "name": "click", "args": { "element": 2 } } }]
+                    }
+                }]
+            }),
+        ),
+    ]);
+    let conn = connector_for(&[(Provider::Gemini, srv.base_url.clone())]);
+    let key = ApiKey::new("test-key");
+    let reply = rt()
+        .block_on(conn.chat_once(Provider::Gemini, "gemini-4-helium", &key, "hi"))
+        .expect("gemini-4 chat");
+    assert_eq!(reply, "OK");
+
+    let target = ProviderTarget::new(Provider::Gemini, "gemini-4-helium", key);
+    let screen = sample_screen();
+    let turn = Turn {
+        goal: "click file",
+        mode: Mode::Drive,
+        outline: &[],
+        log: &[],
+        screen: &screen,
+        image: None,
+    };
+    let action = rt()
+        .block_on(conn.plan_next_action(&target, &turn))
+        .expect("gemini-4 tool call");
+    assert_eq!(
+        action,
+        Action::Click {
+            element: 2,
+            right: false,
+            double: false
+        }
+    );
+
+    let reqs = srv.take_requests();
+    for req in reqs {
+        let body: Value = serde_json::from_str(&req.body).unwrap();
+        let cfg = &body["generationConfig"];
+        assert_eq!(cfg["thinkingConfig"]["thinkingLevel"], "low");
+        assert!(cfg.get("temperature").is_none());
+        assert!(cfg["maxOutputTokens"].as_u64().unwrap() >= 2048);
+    }
+}
+
+#[test]
+fn gemini_parser_skips_thought_parts_for_text_and_tool_calls() {
+    let srv = MockServer::start(vec![
+        MockResponse::json(
+            200,
+            "OK",
+            json!({
+                "candidates": [{
+                    "content": {
+                        "parts": [
+                            { "thought": true, "text": "internal chain of thought" },
+                            { "text": "Final answer" }
+                        ]
+                    }
+                }]
+            }),
+        ),
+        MockResponse::json(
+            200,
+            "OK",
+            json!({
+                "candidates": [{
+                    "content": {
+                        "parts": [
+                            { "thought": true, "functionCall": { "name": "finish", "args": { "success": false, "summary": "wrong" } } },
+                            { "functionCall": { "name": "click", "args": { "element": 1 } } }
+                        ]
+                    }
+                }]
+            }),
+        ),
+    ]);
+    let conn = connector_for(&[(Provider::Gemini, srv.base_url.clone())]);
+    let key = ApiKey::new("test-key");
+
+    let text = rt()
+        .block_on(conn.chat_once(Provider::Gemini, "gemini-4-helium", &key, "hi"))
+        .expect("text reply");
+    assert_eq!(text, "Final answer");
+
+    let target = ProviderTarget::new(Provider::Gemini, "gemini-4-helium", key);
+    let screen = sample_screen();
+    let turn = Turn {
+        goal: "click editor",
+        mode: Mode::Drive,
+        outline: &[],
+        log: &[],
+        screen: &screen,
+        image: None,
+    };
+    let action = rt()
+        .block_on(conn.plan_next_action(&target, &turn))
+        .expect("tool call");
+    assert_eq!(
+        action,
+        Action::Click {
+            element: 1,
+            right: false,
+            double: false
+        }
+    );
+}
+
+#[test]
+fn multi_provider_planner_falls_back_on_primary_network_failure() {
+    // Bind and immediately drop a loopback listener so the port refuses connections fast.
+    let dead_url = {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        format!("http://{addr}")
+    };
+    let srv_groq = MockServer::start(vec![
+        MockResponse::json(
+            200,
+            "OK",
+            json!({ "choices": [{ "message": { "content": "1. Click File" } }] }),
+        ),
+        MockResponse::json(
+            200,
+            "OK",
+            json!({
+                "choices": [{
+                    "message": {
+                        "tool_calls": [{ "function": { "name": "click", "arguments": "{\"element\":2}" } }]
+                    }
+                }]
+            }),
+        ),
+    ]);
+    let conn = connector_for(&[
+        (Provider::Gemini, dead_url),
+        (Provider::Groq, srv_groq.base_url.clone()),
+    ]);
+    let primary = ProviderTarget::new(Provider::Gemini, "gemini-4-helium", ApiKey::new("k1"));
+    let backup = ProviderTarget::new(Provider::Groq, "llama-3.3-70b-versatile", ApiKey::new("k2"));
+    let mut planner = MultiProviderPlanner::new(conn, primary, Some(backup)).expect("planner");
+
+    let screen = sample_screen();
+    let outline = planner.outline("open file", &screen);
+    assert_eq!(outline, vec!["Click File"]);
+
+    let turn = Turn {
+        goal: "open file",
+        mode: Mode::Drive,
+        outline: &outline,
+        log: &[],
+        screen: &screen,
+        image: None,
+    };
+    let action = planner.next_action(&turn).expect("network fallback ok");
+    assert_eq!(
+        action,
+        Action::Click {
+            element: 2,
+            right: false,
+            double: false
+        }
     );
 }
