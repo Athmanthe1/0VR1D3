@@ -229,6 +229,41 @@ fn gemini_lists_and_filters_usable_models() {
         json!({
             "models": [
                 {
+                    "name": "models/antigravity-preview-05-2026",
+                    "displayName": "Antigravity Preview",
+                    "supportedGenerationMethods": ["generateContent"]
+                },
+                {
+                    "name": "models/gemini-2.5-flash-native-audio-preview",
+                    "displayName": "Gemini Native Audio",
+                    "supportedGenerationMethods": ["generateContent"]
+                },
+                {
+                    "name": "models/gemini-2.5-flash-image",
+                    "displayName": "Gemini Image",
+                    "supportedGenerationMethods": ["generateContent"]
+                },
+                {
+                    "name": "models/gemini-live-2.5-flash",
+                    "displayName": "Gemini Live",
+                    "supportedGenerationMethods": ["generateContent", "bidiGenerateContent"]
+                },
+                {
+                    "name": "models/gemini-robotics-er-1.5-preview",
+                    "displayName": "Gemini Robotics",
+                    "supportedGenerationMethods": ["generateContent"]
+                },
+                {
+                    "name": "models/gemini-2.5-pro-preview",
+                    "displayName": "Gemini 2.5 Pro Preview",
+                    "supportedGenerationMethods": ["generateContent"]
+                },
+                {
+                    "name": "models/gemma-3-27b-it",
+                    "displayName": "Gemma 3 27B",
+                    "supportedGenerationMethods": ["generateContent"]
+                },
+                {
                     "name": "models/gemini-2.5-flash",
                     "displayName": "Gemini 2.5 Flash",
                     "inputTokenLimit": 1048576,
@@ -248,6 +283,11 @@ fn gemini_lists_and_filters_usable_models() {
                     "name": "models/imagen-3.0-generate-002",
                     "displayName": "Imagen",
                     "supportedGenerationMethods": ["generateContent"]
+                },
+                {
+                    "name": "models/deep-research-pro-preview",
+                    "displayName": "Deep Research",
+                    "supportedGenerationMethods": ["generateContent"]
                 }
             ]
         }),
@@ -258,8 +298,15 @@ fn gemini_lists_and_filters_usable_models() {
         .block_on(conn.list_models(Provider::Gemini, &key))
         .expect("list models");
 
-    assert_eq!(models.len(), 1);
-    assert_eq!(models[0].id, "gemini-2.5-flash");
+    let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        vec![
+            "gemini-2.5-flash",
+            "gemini-2.5-pro-preview",
+            "gemma-3-27b-it"
+        ]
+    );
     assert_eq!(models[0].display_name, "Gemini 2.5 Flash");
     assert!(models[0].supports_vision);
     assert_eq!(models[0].context_window, Some(1048576));
@@ -281,8 +328,14 @@ fn groq_lists_and_filters_usable_models() {
         "OK",
         json!({
             "data": [
+                { "id": "allam-2-7b", "active": true, "context_window": 4096 },
+                { "id": "groq/compound", "active": true, "context_window": 131072 },
                 { "id": "llama-3.3-70b-versatile", "active": true, "context_window": 131072 },
                 { "id": "meta-llama/llama-4-scout-17b-16e-instruct", "active": true, "context_window": 131072 },
+                { "id": "meta-llama/llama-prompt-guard-2-86m", "active": true },
+                { "id": "openai/gpt-oss-120b", "active": true, "context_window": 131072 },
+                { "id": "openai/gpt-oss-safeguard-20b", "active": true },
+                { "id": "qwen/qwen3-32b", "active": true, "context_window": 131072 },
                 { "id": "whisper-large-v3-turbo", "active": true },
                 { "id": "playai-tts", "active": true },
                 { "id": "llama-guard-3-8b", "active": true },
@@ -301,7 +354,10 @@ fn groq_lists_and_filters_usable_models() {
         ids,
         vec![
             "llama-3.3-70b-versatile",
-            "meta-llama/llama-4-scout-17b-16e-instruct"
+            "meta-llama/llama-4-scout-17b-16e-instruct",
+            "openai/gpt-oss-120b",
+            "qwen/qwen3-32b",
+            "allam-2-7b"
         ]
     );
     assert!(!models[0].supports_vision);

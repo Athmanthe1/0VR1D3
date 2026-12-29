@@ -133,6 +133,10 @@ fn is_usable_gemini_model(id: &str, methods: &[String]) -> bool {
         return false;
     }
     let lower = id.to_lowercase();
+    // Exclude specialized agents and Interactions-API-only models (e.g. antigravity-*).
+    if !(lower.starts_with("gemini-") || lower.starts_with("gemma-")) {
+        return false;
+    }
     const EXCLUDE: &[&str] = &[
         "embedding",
         "embed-",
@@ -140,13 +144,37 @@ fn is_usable_gemini_model(id: &str, methods: &[String]) -> bool {
         "imagen",
         "veo",
         "lyria",
-        "-tts",
-        "tts-",
+        "tts",
+        "native-audio",
         "-audio",
+        "audio-",
+        "-live",
+        "live-",
+        "bidi",
         "robotics",
         "computer-use",
+        "deep-research",
+        "-image",
+        "antigravity",
+        "interactions",
     ];
     !EXCLUDE.iter().any(|pat| lower.contains(pat))
+}
+
+fn gemini_model_rank(id: &str) -> (u8, String) {
+    let lower = id.to_lowercase();
+    let tier = if lower.starts_with("gemini-") {
+        if lower.contains("preview") || lower.contains("exp") {
+            1
+        } else {
+            0
+        }
+    } else if lower.starts_with("gemma-") {
+        2
+    } else {
+        3
+    };
+    (tier, lower)
 }
 
 fn gemini_supports_vision(id: &str) -> bool {
@@ -161,14 +189,36 @@ fn is_usable_groq_model(id: &str, active: Option<bool>) -> bool {
     let lower = id.to_lowercase();
     const EXCLUDE: &[&str] = &[
         "whisper",
+        "speech",
         "tts",
         "guard",
         "orpheus",
         "embed",
         "moderation",
         "playai",
+        "compound",
     ];
     !EXCLUDE.iter().any(|pat| lower.contains(pat))
+}
+
+fn groq_model_rank(id: &str) -> (u8, String) {
+    let lower = id.to_lowercase();
+    let tier = if lower.starts_with("llama-")
+        || lower.starts_with("meta-llama/")
+        || lower.starts_with("openai/")
+        || lower.starts_with("qwen/")
+        || lower.starts_with("deepseek-")
+        || lower.starts_with("mistral")
+        || lower.starts_with("mixtral")
+        || lower.starts_with("gemma")
+    {
+        0
+    } else if lower.starts_with("allam-") {
+        2
+    } else {
+        1
+    };
+    (tier, lower)
 }
 
 fn openai_supports_vision(id: &str) -> bool {
@@ -267,7 +317,7 @@ impl ProviderBackend for GeminiBackend {
                     context_window,
                 });
             }
-            models.sort_by(|a, b| a.id.cmp(&b.id));
+            models.sort_by_key(|m| gemini_model_rank(&m.id));
             Ok(models)
         })
     }
@@ -501,7 +551,7 @@ impl ProviderBackend for OpenAiCompatBackend {
                     context_window,
                 });
             }
-            models.sort_by(|a, b| a.id.cmp(&b.id));
+            models.sort_by_key(|m| groq_model_rank(&m.id));
             Ok(models)
         })
     }

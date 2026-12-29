@@ -129,5 +129,12 @@
 - Live Gemini & Groq API verification requires the user to run `crates/planner/examples/smoke.rs` with their own `GEMINI_API_KEY` / `GROQ_API_KEY`.
 - `cargo-xwin` is not installed yet on the Linux host.
 
+### Post-Smoke-Test Filter Fix (Step 3 follow-up)
+- **Gemini filtering (`crates/planner/src/providers.rs`):** Restricted `is_usable_gemini_model` to `generateContent` models prefixed `gemini-` or `gemma-` (excluding specialized/Interactions-API-only agents like `antigravity-*`, plus `native-audio`, `-live`/`live-`, `bidi`, `deep-research`, `-image`, `interactions`, `tts`, `embedding`, `imagen`, `veo`, `lyria`, `robotics`, `computer-use`). Added `gemini_model_rank` so stable `gemini-*` models rank ahead of preview/exp and `gemma-*`.
+- **Groq filtering (`crates/planner/src/providers.rs`):** Preserves all active chat/tool-capable models including namespaced IDs (`meta-llama/*`, `qwen/*`, `openai/*`) while excluding non-chat models (`whisper`, `speech`, `tts`, `guard`, `orpheus`, `embed`, `moderation`, `playai`, `compound`). Added `groq_model_rank` so flagship/instruction families rank ahead of small/regional models such as `allam-2-7b`.
+- **Smoke test (`crates/planner/examples/smoke.rs`):** Prints the first 10 filtered model IDs, falls back on unsupported-API HTTP 400 (with logging) during `chat_once`, adds a real `plan_next_action` tool-call test on a synthetic Notepad snapshot, and keeps the invalid-key test.
+- **Note on Groq count:** `OpenAiCompatBackend::list_models` never dropped `/` IDs; `allam-2-7b` appeared first previously solely due to alphabetical sorting. Printing the first 10 filtered IDs in `smoke.rs` makes the exact live model list visible.
+- **Verification:** `cargo fmt --all -- --check` PASS, `cargo clippy --workspace --all-targets -- -D warnings` PASS (0 warnings), `cargo test --workspace` PASS (`exec-core`: 13, `planner`: 10, `windows-backend`: 2, `ovr1d3`/doc-tests: 0).
+
 ### Next Milestone
-- **Step 4:** `windows-backend` `observe()` + `DryRun` & `Guide` (Spec M1–M2) — after user runs the live smoke test and verifies Windows CI build for Step 3.
+- **Step 4:** `windows-backend` `observe()` + `DryRun` & `Guide` (Spec M1–M2) — after user runs the updated live smoke test and verifies Windows CI build for Step 3.
