@@ -25,6 +25,15 @@ export interface AppConfigSnapshot {
   secret_backend: string;
 }
 
+/** Live status event emitted during `DryRun` and `Guide` tasks. */
+export interface TaskUpdate {
+  status: "running" | "done" | "stopped" | "failed";
+  mode: Mode;
+  previous_step: string | null;
+  active_step: string;
+  summary: string;
+}
+
 export const MODE_OPTIONS: ReadonlyArray<{
   value: Mode;
   shortLabel: string;
@@ -78,6 +87,9 @@ export const ipc = {
     invoke<ModelInfo[]>("list_provider_models", { provider }),
   sendTypedChat: (provider: Provider, model: string, prompt: string) =>
     invoke<string>("send_typed_chat", { provider, model, prompt }),
+  startTask: (goal: string, mode: Mode) =>
+    invoke<void>("start_task", { goal, mode }),
+  stopTask: () => invoke<void>("stop_task"),
 
   openCommandBar: () => invoke<void>("open_command_bar"),
   toggleCommandBar: () => invoke<void>("toggle_command_bar"),
@@ -89,4 +101,6 @@ export const ipc = {
 
   onStateChange: (cb: (snap: AppConfigSnapshot) => void): Promise<UnlistenFn> =>
     listen<AppConfigSnapshot>("ovr1d3://state", (event) => cb(event.payload)),
+  onTaskUpdate: (cb: (update: TaskUpdate) => void): Promise<UnlistenFn> =>
+    listen<TaskUpdate>("ovr1d3://task", (event) => cb(event.payload)),
 };

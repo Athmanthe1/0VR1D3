@@ -5,23 +5,28 @@
 //! in `SecretStore` (Windows Credential Manager on Windows, session memory on Linux)
 //! and are never returned to the frontend.
 
+use exec_core::engine::{self, Human, TaskResult};
+use exec_core::policy::Config as PolicyConfig;
 use exec_core::types::Mode;
-use planner::{ApiKey, Connector, ModelInfo, Provider};
+use planner::{ApiKey, Connector, ModelInfo, MultiProviderPlanner, Provider, ProviderTarget};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
 use tauri::menu::{MenuBuilder, MenuItemBuilder};
 use tauri::tray::TrayIconBuilder;
 use tauri::{
     AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, State, WebviewUrl,
     WebviewWindowBuilder,
 };
-use windows_backend::SecretStore;
+use windows_backend::{SecretStore, WindowsBackend};
 
 pub const ORB_WINDOW_LABEL: &str = "OrbWindow";
 pub const COMMAND_BAR_LABEL: &str = "CommandBarWindow";
 pub const SETTINGS_LABEL: &str = "SettingsWindow";
 const STATE_EVENT: &str = "ovr1d3://state";
+const TASK_EVENT: &str = "ovr1d3://task";
 
 const COMMAND_BAR_WIDTH: f64 = 580.0;
 const COMMAND_BAR_MIN_HEIGHT: f64 = 64.0;
@@ -56,11 +61,23 @@ impl Default for SessionPrefs {
     }
 }
 
+/// Live status event emitted to `CommandBarWindow` during `DryRun` / `Guide` execution.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskUpdate {
+    pub status: String, // "running" | "done" | "stopped" | "failed"
+    pub mode: Mode,
+    pub previous_step: Option<String>,
+    pub active_step: String,
+    pub summary: String,
+}
+
 /// Shared Tauri-managed application state.
 pub struct AppState {
     secrets: Box<dyn SecretStore>,
     connector: Connector,
     prefs: Mutex<SessionPrefs>,
+    task_cancel: Arc<AtomicBool>,
+    task_running: Arc<AtomicBool>,
 }
 
 impl AppState {
@@ -70,6 +87,8 @@ impl AppState {
             secrets: windows_backend::default_store(),
             connector,
             prefs: Mutex::new(SessionPrefs::default()),
+            task_cancel: Arc::new(AtomicBool::new(false)),
+            task_running: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -273,9 +292,208 @@ fn position_command_bar(app: &AppHandle, win: &tauri::WebviewWindow) {
     }
 }
 
+#[cfg(windows)]
+fn exclude_window_from_capture(win: &tauri::WebviewWindow) {
+    if let Ok(hwnd) = win.hwnd() {
+        let _ = windows_backend::set_window_exclude_from_capture(hwnd.0 as isize);
+    }
+}
+
+#[cfg(not(windows))]
+fn exclude_window_from_capture(_win: &tauri::WebviewWindow) {}
+
+struct RunningGuard(Arc<AtomicBool>);
+impl Drop for RunningGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+struct TauriHuman {
+    app: AppHandle,
+    mode: Mode,
+    previous_step: Option<String>,
+    active_step: String,
+}
+
+impl TauriHuman {
+    fn new(app: AppHandle, mode: Mode) -> Self {
+        Self {
+            app,
+            mode,
+            previous_step: None,
+            active_step: "Reading active window...".into(),
+        }
+    }
+
+    fn emit(&self, status: &str, summary: &str) {
+        let _ = self.app.emit(
+            TASK_EVENT,
+            TaskUpdate {
+                status: status.to_string(),
+                mode: self.mode,
+                previous_step: self.previous_step.clone(),
+                active_step: self.active_step.clone(),
+                summary: summary.to_string(),
+            },
+        );
+    }
+}
+
+impl Human for TauriHuman {
+    fn approve(&mut self, what: &str, why: &str) -> bool {
+        // Step 4 is strictly read-only; physical approval card arrives in Step 5.
+        self.previous_step = Some(self.active_step.clone());
+        self.active_step = format!("Blocked (needs approval): {what}");
+        self.emit("running", why);
+        false
+    }
+
+    fn ask(&mut self, question: &str) -> Option<String> {
+        self.previous_step = Some(self.active_step.clone());
+        self.active_step = question.to_string();
+        self.emit("running", "User reply required");
+        None
+    }
+
+    fn notify(&mut self, line: &str) {
+        self.previous_step = Some(self.active_step.clone());
+        self.active_step = line.to_string();
+        self.emit("running", "");
+    }
+}
+
+#[tauri::command]
+fn start_task(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    goal: String,
+    mode: Mode,
+) -> Result<(), String> {
+    let trimmed = goal.trim().to_string();
+    if trimmed.is_empty() {
+        return Err("Enter a goal before starting.".into());
+    }
+    if !matches!(mode, Mode::DryRun | Mode::Guide) {
+        return Err(
+            "Background and Drive modes are disabled until Step 5 (Stop/Approval) and Step 6 pass."
+                .into(),
+        );
+    }
+
+    let (primary_provider, primary_model, backup_target) = {
+        let prefs = state
+            .prefs
+            .lock()
+            .map_err(|_| "application state lock poisoned".to_string())?;
+        let provider = prefs.active_provider;
+        let model = prefs
+            .planner_models
+            .get(&provider)
+            .cloned()
+            .unwrap_or_default();
+        if model.trim().is_empty() {
+            return Err(
+                "No planner model selected. Refresh models in Settings and pick one.".into(),
+            );
+        }
+        let backup = Provider::ALL
+            .iter()
+            .copied()
+            .find(|&p| p != provider)
+            .and_then(|bp| {
+                let bm = prefs.planner_models.get(&bp)?.clone();
+                let bk = state.read_key(bp).ok()?;
+                Some(ProviderTarget::new(bp, bm, bk))
+            });
+        (provider, model, backup)
+    };
+
+    let primary_key = state.read_key(primary_provider)?;
+    let primary_target = ProviderTarget::new(primary_provider, primary_model, primary_key);
+
+    if state
+        .task_running
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err("A task is already running. Press Stop first.".into());
+    }
+
+    state.task_cancel.store(false, Ordering::SeqCst);
+    let cancel = Arc::clone(&state.task_cancel);
+    let running = Arc::clone(&state.task_running);
+
+    let spawn_res = thread::Builder::new()
+        .name("ovr1d3-engine".into())
+        .spawn(move || {
+            let _running_guard = RunningGuard(running);
+            let mut human = TauriHuman::new(app.clone(), mode);
+            human.emit("running", &format!("Starting {mode:?} task..."));
+
+            let connector = match Connector::new() {
+                Ok(c) => c,
+                Err(e) => {
+                    human.active_step = "Planner initialization failed".into();
+                    human.emit("failed", &e.to_string());
+                    return;
+                }
+            };
+            let mut planner =
+                match MultiProviderPlanner::new(connector, primary_target, backup_target) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        human.active_step = "Planner runtime failed".into();
+                        human.emit("failed", &e.to_string());
+                        return;
+                    }
+                };
+
+            let mut backend = WindowsBackend::new();
+            let _ = backend.capture_target_window();
+            let cfg = PolicyConfig::default();
+
+            let result = engine::run(
+                &trimmed,
+                mode,
+                &mut backend,
+                &mut planner,
+                &mut human,
+                &cfg,
+                &cancel,
+            );
+            backend.hide_overlay();
+
+            match result {
+                TaskResult::Done(summary) => {
+                    human.emit("done", &summary);
+                }
+                TaskResult::Stopped(reason) => {
+                    human.emit("stopped", &reason);
+                }
+                TaskResult::Failed(reason) => {
+                    human.emit("failed", &reason);
+                }
+            }
+        });
+
+    if let Err(err) = spawn_res {
+        state.task_running.store(false, Ordering::SeqCst);
+        return Err(format!("failed to start task thread: {err}"));
+    }
+
+    Ok(())
+}
+
+#[tauri::command]
+fn stop_task(state: State<'_, AppState>) {
+    state.task_cancel.store(true, Ordering::SeqCst);
+}
+
 #[tauri::command]
 fn open_command_bar(app: AppHandle) -> Result<(), String> {
     if let Some(win) = app.get_webview_window(COMMAND_BAR_LABEL) {
+        exclude_window_from_capture(&win);
         let _ = win.show();
         let _ = win.set_focus();
         return Ok(());
@@ -295,6 +513,7 @@ fn open_command_bar(app: AppHandle) -> Result<(), String> {
     .shadow(false)
     .build()
     .map_err(|e| format!("failed to open command bar: {e}"))?;
+    exclude_window_from_capture(&win);
     position_command_bar(&app, &win);
     let _ = win.set_focus();
     Ok(())
@@ -331,6 +550,7 @@ fn resize_command_bar(app: AppHandle, height: f64) -> Result<(), String> {
 #[tauri::command]
 fn open_settings(app: AppHandle) -> Result<(), String> {
     if let Some(win) = app.get_webview_window(SETTINGS_LABEL) {
+        exclude_window_from_capture(&win);
         let _ = win.show();
         let _ = win.set_focus();
         return Ok(());
@@ -344,6 +564,7 @@ fn open_settings(app: AppHandle) -> Result<(), String> {
         .center()
         .build()
         .map_err(|e| format!("failed to open settings: {e}"))?;
+    exclude_window_from_capture(&win);
     let _ = win.set_focus();
     Ok(())
 }
@@ -395,9 +616,13 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    windows_backend::enable_per_monitor_dpi_aware();
     tauri::Builder::default()
         .manage(AppState::new())
         .setup(|app| {
+            if let Some(orb) = app.get_webview_window(ORB_WINDOW_LABEL) {
+                exclude_window_from_capture(&orb);
+            }
             // Best-effort tray setup so headless/minimal Linux sessions still open OrbWindow.
             let _ = setup_tray(app.handle());
             Ok(())
@@ -413,6 +638,8 @@ pub fn run() {
             test_provider_key,
             list_provider_models,
             send_typed_chat,
+            start_task,
+            stop_task,
             open_command_bar,
             toggle_command_bar,
             close_command_bar,

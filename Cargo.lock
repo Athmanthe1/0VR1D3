@@ -3927,6 +3927,7 @@ dependencies = [
 name = "windows-backend"
 version = "0.1.0"
 dependencies = [
+ "exec-core",
  "windows 0.101.0",
  "zeroize",
 ]

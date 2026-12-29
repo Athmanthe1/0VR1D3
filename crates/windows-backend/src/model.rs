@@ -1,0 +1,599 @@
+//! Cross-platform pure logic shared by the Windows backend and unit tests.
+//!
+//! Enforces exact M1/M2 caps, password redaction, blocked-window title hiding,
+//! virtual-desktop coordinate math (including negative multi-monitor offsets),
+//! snapshot change fingerprinting, and Guide overlay layout geometry.
+
+use exec_core::policy::{self, Config as PolicyConfig};
+use exec_core::types::{Element, Rect, Snapshot};
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+
+/// Maximum number of UI elements returned per `observe()` snapshot.
+pub const MAX_ELEMENTS: usize = 120;
+/// Maximum Unicode character count for an element's `name`.
+pub const MAX_NAME_CHARS: usize = 80;
+/// Maximum Unicode character count for an element's `value`.
+pub const MAX_VALUE_CHARS: usize = 200;
+/// Maximum number of tree nodes visited in one UIA walk (prevents runaway walks on huge DOMs).
+pub const MAX_WALK_NODES: usize = 2_000;
+/// Per-call timeout enforced on the dedicated UIA COM MTA worker thread.
+pub const UIA_TIMEOUT_MS: u64 = 3_000;
+/// Maximum wait for `Guide` mode `point_at` while polling for screen change.
+pub const GUIDE_WAIT_MAX_MS: u64 = 60_000;
+/// Polling interval when waiting for cancel/change in `Guide` mode and `wait_for`.
+pub const POLL_INTERVAL_MS: u64 = 300;
+/// Maximum wait allowed for `wait_for`.
+pub const WAIT_FOR_MAX_SECS: u8 = 30;
+/// Border thickness in physical pixels for the `GuideOverlay` bounding box.
+pub const OVERLAY_BORDER_PX: i32 = 2;
+
+/// Metadata for a top-level desktop window returned by `list_windows`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowInfo {
+    /// 1-based index shown to the user and planner (`1: title (app)`).
+    pub index: u32,
+    /// Raw HWND cast to `isize` (0 on non-Windows tests).
+    pub hwnd: isize,
+    /// Process ID owning the window.
+    pub pid: u32,
+    /// Lowercase process executable name (e.g. `"notepad.exe"`).
+    pub app: String,
+    /// Window title text (before redaction).
+    pub title: String,
+    /// Whether the window runs with an elevated/administrator token.
+    pub elevated: bool,
+    /// Whether the window belongs to 0VR1D3's own process.
+    pub own_window: bool,
+}
+
+/// Bounds of the Windows virtual desktop in physical pixels.
+/// `left` and `top` may be negative when a secondary monitor sits left of or above primary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VirtualDesktop {
+    pub left: i32,
+    pub top: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+impl VirtualDesktop {
+    pub fn right(self) -> i32 {
+        self.left.saturating_add(self.width)
+    }
+
+    pub fn bottom(self) -> i32 {
+        self.top.saturating_add(self.height)
+    }
+
+    /// Normalize a physical virtual-desktop coordinate to the 0..=65535 range used by
+    /// `SendInput` (`MOUSEEVENTF_VIRTUALDESK`). Clamped cleanly for safety.
+    pub fn normalize_point(self, x: i32, y: i32) -> (i32, i32) {
+        let w = (self.width - 1).max(1) as i64;
+        let h = (self.height - 1).max(1) as i64;
+        let nx = ((x as i64 - self.left as i64) * 65_535 / w).clamp(0, 65_535) as i32;
+        let ny = ((y as i64 - self.top as i64) * 65_535 / h).clamp(0, 65_535) as i32;
+        (nx, ny)
+    }
+}
+
+/// Computed physical-pixel layout for the native Win32 `GuideOverlay` window.
+/// All `target_box` and `pill_rect` coordinates are relative to `(window_x, window_y)`.
+#[derive(Debug, Clone)]
+pub struct OverlayLayout {
+    pub window_x: i32,
+    pub window_y: i32,
+    pub window_w: i32,
+    pub window_h: i32,
+    /// Bounding box drawn around the target element (local coordinates inside the overlay window).
+    pub box_rect: Rect,
+    /// Attached pill label box (local coordinates inside the overlay window).
+    pub pill_rect: Rect,
+    /// Border stroke thickness in physical pixels.
+    pub border_px: i32,
+}
+
+/// Truncate `s` to at most `max_chars` Unicode scalar values, trimming trailing whitespace
+/// only if truncation occurred so output stays clean.
+pub fn truncate_chars(s: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let mut chars = s.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        prefix
+    } else {
+        s.to_string()
+    }
+}
+
+/// Normalize whitespace in UIA names/values (collapses CR/LF/tabs into single spaces).
+pub fn clean_ui_text(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Enforce password redaction and name/value length caps on a single UI element.
+pub fn sanitize_element(mut el: Element) -> Element {
+    el.name = truncate_chars(&clean_ui_text(&el.name), MAX_NAME_CHARS);
+    if el.is_password {
+        el.value = None;
+    } else {
+        el.value = el
+            .value
+            .map(|v| truncate_chars(&clean_ui_text(&v), MAX_VALUE_CHARS));
+    }
+    el
+}
+
+/// Enforce element count cap, password redaction, and sequential 1-based IDs on a snapshot.
+pub fn finalize_snapshot(mut snap: Snapshot) -> Snapshot {
+    snap.app = snap.app.to_ascii_lowercase();
+    snap.elements.truncate(MAX_ELEMENTS);
+    snap.elements = snap
+        .elements
+        .into_iter()
+        .enumerate()
+        .map(|(idx, el)| {
+            let mut clean = sanitize_element(el);
+            clean.id = (idx + 1) as u32;
+            clean
+        })
+        .collect();
+    snap
+}
+
+/// Return true if a window should have its contents/title shielded by policy.
+pub fn is_window_blocked(win: &WindowInfo, cfg: &PolicyConfig) -> bool {
+    let probe = Snapshot {
+        app: win.app.clone(),
+        title: win.title.clone(),
+        elevated: win.elevated,
+        own_window: win.own_window,
+        elements: Vec::new(),
+    };
+    policy::is_blocked_window(&probe, cfg)
+}
+
+/// Format visible top-level windows as `1: title (app)` lines, hiding titles of blocked windows.
+pub fn format_window_list(windows: &[WindowInfo], cfg: &PolicyConfig) -> Vec<String> {
+    windows
+        .iter()
+        .map(|w| {
+            let app = w.app.to_ascii_lowercase();
+            if is_window_blocked(w, cfg) {
+                format!("{}: [blocked window] ({app})", w.index)
+            } else {
+                let title = truncate_chars(&clean_ui_text(&w.title), MAX_NAME_CHARS);
+                format!("{}: {title} ({app})", w.index)
+            }
+        })
+        .collect()
+}
+
+/// Map a numeric UIA control type ID to the lowercase role string expected by `exec-core`.
+pub fn control_type_to_role(control_type_id: i32) -> &'static str {
+    match control_type_id {
+        50000 => "button",
+        50001 => "calendar",
+        50002 => "checkbox",
+        50003 => "combobox",
+        50004 => "edit",
+        50005 => "hyperlink",
+        50006 => "image",
+        50007 => "listitem",
+        50008 => "list",
+        50009 => "menu",
+        50010 => "menubar",
+        50011 => "menuitem",
+        50012 => "progressbar",
+        50013 => "radiobutton",
+        50014 => "scrollbar",
+        50015 => "slider",
+        50016 => "spinner",
+        50017 => "statusbar",
+        50018 => "tab",
+        50019 => "tabitem",
+        50020 => "text",
+        50021 => "toolbar",
+        50022 => "tooltip",
+        50023 => "tree",
+        50024 => "treeitem",
+        50025 => "custom",
+        50026 => "group",
+        50027 => "thumb",
+        50028 => "datagrid",
+        50029 => "dataitem",
+        50030 => "document",
+        50031 => "splitbutton",
+        50032 => "window",
+        50033 => "pane",
+        50034 => "header",
+        50035 => "headeritem",
+        50036 => "table",
+        50037 => "titlebar",
+        50038 => "separator",
+        50039 => "semanticzoom",
+        50040 => "appbar",
+        _ => "control",
+    }
+}
+
+/// Interactive/semantic control types kept during UIA observation.
+pub fn should_keep_element(role: &str, name: &str, value: Option<&str>, is_password: bool) -> bool {
+    if is_password {
+        return true;
+    }
+    let has_name = !name.trim().is_empty();
+    let has_value = value.map(|v| !v.trim().is_empty()).unwrap_or(false);
+    match role {
+        // Always keep editable/interactive controls even if unnamed (policy asks before clicking unnamed controls).
+        "button" | "edit" | "checkbox" | "radiobutton" | "combobox" | "hyperlink" | "menuitem"
+        | "listitem" | "treeitem" | "tabitem" | "slider" | "spinner" | "splitbutton"
+        | "document" | "dataitem" | "headeritem" | "calendar" => true,
+        // Keep short visible text labels when they have content.
+        "text" => has_name || has_value,
+        // Skip structural containers unless they carry a meaningful name and are not generic panes.
+        "window" | "pane" | "group" | "toolbar" | "menubar" | "menu" | "list" | "tree" | "tab"
+        | "datagrid" | "table" | "header" | "statusbar" | "titlebar" | "scrollbar"
+        | "separator" | "tooltip" => false,
+        _ => has_name,
+    }
+}
+
+/// Compute a stable screen fingerprint for detecting changes in `Guide` mode `point_at`.
+pub fn snapshot_fingerprint(s: &Snapshot) -> u64 {
+    let mut h = DefaultHasher::new();
+    (&s.app, &s.title, s.elevated, s.own_window).hash(&mut h);
+    s.elements.len().hash(&mut h);
+    for e in &s.elements {
+        (
+            &e.key,
+            &e.role,
+            &e.name,
+            &e.value,
+            e.enabled,
+            e.is_password,
+            e.rect.x,
+            e.rect.y,
+            e.rect.w,
+            e.rect.h,
+        )
+            .hash(&mut h);
+    }
+    h.finish()
+}
+
+/// Return true if any visible title or element name/value contains `needle` (case-insensitive).
+pub fn snapshot_contains_text(s: &Snapshot, needle: &str) -> bool {
+    let q = needle.trim().to_lowercase();
+    if q.is_empty() {
+        return true;
+    }
+    if s.title.to_lowercase().contains(&q) {
+        return true;
+    }
+    s.elements.iter().any(|e| {
+        e.name.to_lowercase().contains(&q)
+            || e.value
+                .as_deref()
+                .map(|v| v.to_lowercase().contains(&q))
+                .unwrap_or(false)
+    })
+}
+
+/// Build the display label for `GuideOverlay`, prefixing the element number when not already present.
+pub fn format_overlay_label(element_id: u32, raw_label: &str) -> String {
+    let cleaned = truncate_chars(&clean_ui_text(raw_label), MAX_NAME_CHARS);
+    if cleaned.is_empty() {
+        return format!("{element_id}.");
+    }
+    let prefix = format!("{element_id}.");
+    if cleaned.starts_with(&prefix) {
+        cleaned
+    } else {
+        format!("{element_id}. {cleaned}")
+    }
+}
+
+/// Compute exact physical-pixel geometry for the `GuideOverlay` layered window, supporting
+/// negative virtual-desktop coordinates on multi-monitor setups and keeping the pill label
+/// attached to the box without clipping off the top/right edges of the desktop.
+pub fn compute_overlay_layout(
+    target: &Rect,
+    pill_w: i32,
+    pill_h: i32,
+    desktop: VirtualDesktop,
+    border_px: i32,
+    gap_px: i32,
+) -> Option<OverlayLayout> {
+    if target.w <= 0 || target.h <= 0 {
+        return None;
+    }
+    let border = border_px.max(1);
+    let pill_w = pill_w.max(24);
+    let pill_h = pill_h.max(16);
+
+    // Outer box wraps the target element so the target's interior remains completely unobstructed.
+    let box_left = target.x.saturating_sub(border);
+    let box_top = target.y.saturating_sub(border);
+    let box_right = target.x.saturating_add(target.w).saturating_add(border);
+    let box_bottom = target.y.saturating_add(target.h).saturating_add(border);
+
+    // Prefer placing the pill directly above the top-left of the box; flip below if near desktop top.
+    let above_top = box_top.saturating_sub(gap_px).saturating_sub(pill_h);
+    let pill_top = if above_top >= desktop.top {
+        above_top
+    } else {
+        let below_top = box_bottom.saturating_add(gap_px);
+        if below_top.saturating_add(pill_h) <= desktop.bottom() {
+            below_top
+        } else {
+            // Last resort (element spans full monitor height): sit inside top-left corner.
+            target.y.saturating_add(gap_px)
+        }
+    };
+
+    // Align pill left edge with the box left edge, clamping right edge within the virtual desktop.
+    let max_pill_left = desktop.right().saturating_sub(pill_w).max(desktop.left);
+    let pill_left = box_left.clamp(desktop.left, max_pill_left);
+
+    let win_left = box_left.min(pill_left);
+    let win_top = box_top.min(pill_top);
+    let win_right = box_right.max(pill_left.saturating_add(pill_w));
+    let win_bottom = box_bottom.max(pill_top.saturating_add(pill_h));
+
+    let win_w = win_right.saturating_sub(win_left);
+    let win_h = win_bottom.saturating_sub(win_top);
+    if win_w <= 0 || win_h <= 0 {
+        return None;
+    }
+
+    Some(OverlayLayout {
+        window_x: win_left,
+        window_y: win_top,
+        window_w: win_w,
+        window_h: win_h,
+        box_rect: Rect {
+            x: box_left - win_left,
+            y: box_top - win_top,
+            w: box_right - box_left,
+            h: box_bottom - box_top,
+        },
+        pill_rect: Rect {
+            x: pill_left - win_left,
+            y: pill_top - win_top,
+            w: pill_w,
+            h: pill_h,
+        },
+        border_px: border,
+    })
+}
+
+/// Convert a monitor DPI (96 = 100%, 144 = 150%, 192 = 200%) to a scaled pixel integer.
+pub fn scale_for_dpi(px_at_96: i32, dpi: u32) -> i32 {
+    let clamped_dpi = dpi.clamp(72, 480) as i64;
+    ((px_at_96 as i64 * clamped_dpi + 48) / 96).max(1) as i32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_el(id: u32, name: &str, value: Option<&str>, is_password: bool) -> Element {
+        Element {
+            id,
+            key: format!("k{id}"),
+            role: "edit".into(),
+            name: name.into(),
+            value: value.map(str::to_string),
+            enabled: true,
+            is_password,
+            rect: Rect {
+                x: 10,
+                y: 20,
+                w: 100,
+                h: 30,
+            },
+        }
+    }
+
+    #[test]
+    fn caps_elements_names_and_values() {
+        let long_name = "é".repeat(120); // multi-byte UTF-8 chars
+        let long_value = "漢".repeat(260);
+        let els: Vec<Element> = (0..150)
+            .map(|i| mk_el(i, &long_name, Some(&long_value), false))
+            .collect();
+        let snap = finalize_snapshot(Snapshot {
+            app: "Notepad.EXE".into(),
+            title: "Test".into(),
+            elevated: false,
+            own_window: false,
+            elements: els,
+        });
+
+        assert_eq!(snap.app, "notepad.exe");
+        assert_eq!(snap.elements.len(), MAX_ELEMENTS);
+        assert_eq!(snap.elements[0].id, 1);
+        assert_eq!(snap.elements[MAX_ELEMENTS - 1].id, MAX_ELEMENTS as u32);
+        assert_eq!(snap.elements[0].name.chars().count(), MAX_NAME_CHARS);
+        assert_eq!(
+            snap.elements[0].value.as_ref().unwrap().chars().count(),
+            MAX_VALUE_CHARS
+        );
+    }
+
+    #[test]
+    fn password_fields_always_redact_value() {
+        let clean = sanitize_element(mk_el(1, "Password", Some("super-secret"), true));
+        assert!(clean.is_password);
+        assert_eq!(clean.value, None);
+    }
+
+    #[test]
+    fn list_windows_hides_blocked_window_titles() {
+        let cfg = PolicyConfig::default();
+        let windows = vec![
+            WindowInfo {
+                index: 1,
+                hwnd: 10,
+                pid: 100,
+                app: "notepad.exe".into(),
+                title: "Notes.txt - Notepad".into(),
+                elevated: false,
+                own_window: false,
+            },
+            WindowInfo {
+                index: 2,
+                hwnd: 20,
+                pid: 200,
+                app: "powershell.exe".into(),
+                title: "Secret Admin Script".into(),
+                elevated: false,
+                own_window: false,
+            },
+            WindowInfo {
+                index: 3,
+                hwnd: 30,
+                pid: 300,
+                app: "chrome.exe".into(),
+                title: "My NetBanking Portal".into(),
+                elevated: false,
+                own_window: false,
+            },
+            WindowInfo {
+                index: 4,
+                hwnd: 40,
+                pid: 400,
+                app: "ovr1d3.exe".into(),
+                title: "0VR1D3 Command Bar".into(),
+                elevated: false,
+                own_window: true,
+            },
+        ];
+
+        let lines = format_window_list(&windows, &cfg);
+        assert_eq!(lines[0], "1: Notes.txt - Notepad (notepad.exe)");
+        assert_eq!(lines[1], "2: [blocked window] (powershell.exe)");
+        assert_eq!(lines[2], "3: [blocked window] (chrome.exe)");
+        assert_eq!(lines[3], "4: [blocked window] (ovr1d3.exe)");
+    }
+
+    #[test]
+    fn virtual_desktop_normalization_handles_negative_coordinates() {
+        let desktop = VirtualDesktop {
+            left: -1920,
+            top: -1080,
+            width: 3840,
+            height: 2160,
+        };
+        assert_eq!(desktop.normalize_point(-1920, -1080), (0, 0));
+        assert_eq!(desktop.normalize_point(1919, 1079), (65_535, 65_535));
+        let (mid_x, mid_y) = desktop.normalize_point(0, 0);
+        assert!((32_700..=32_850).contains(&mid_x));
+        assert!((32_700..=32_850).contains(&mid_y));
+        // Out-of-bounds clamps safely.
+        assert_eq!(desktop.normalize_point(-5000, 9999), (0, 65_535));
+    }
+
+    #[test]
+    fn overlay_layout_supports_negative_monitor_and_top_edge_flip() {
+        let dual = VirtualDesktop {
+            left: -1920,
+            top: 0,
+            width: 3840,
+            height: 1080,
+        };
+
+        // Target on left monitor (negative X) with room above for the pill.
+        let left_target = Rect {
+            x: -1200,
+            y: 300,
+            w: 140,
+            h: 40,
+        };
+        let layout = compute_overlay_layout(&left_target, 160, 28, dual, 2, 4).unwrap();
+        assert_eq!(layout.window_x, -1202);
+        assert_eq!(layout.window_y, 266);
+        // Box interior starts at exact physical target coordinate.
+        assert_eq!(
+            layout.window_x + layout.box_rect.x + layout.border_px,
+            left_target.x
+        );
+        assert_eq!(
+            layout.window_y + layout.box_rect.y + layout.border_px,
+            left_target.y
+        );
+        assert_eq!(layout.box_rect.w, left_target.w + 4);
+        assert_eq!(layout.box_rect.h, left_target.h + 4);
+
+        // Target at very top of screen: pill flips below box instead of clipping off-screen.
+        let top_target = Rect {
+            x: 100,
+            y: 4,
+            w: 100,
+            h: 32,
+        };
+        let flipped = compute_overlay_layout(&top_target, 150, 28, dual, 2, 4).unwrap();
+        assert!(flipped.pill_rect.y > flipped.box_rect.y);
+        assert!(flipped.window_y >= dual.top);
+
+        // Zero-sized rect yields None.
+        assert!(compute_overlay_layout(
+            &Rect {
+                x: 0,
+                y: 0,
+                w: 0,
+                h: 20
+            },
+            100,
+            24,
+            dual,
+            2,
+            4
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn overlay_layout_clamps_right_edge_and_scales_dpi() {
+        let single = VirtualDesktop {
+            left: 0,
+            top: 0,
+            width: 1920,
+            height: 1080,
+        };
+        let edge_target = Rect {
+            x: 1860,
+            y: 200,
+            w: 50,
+            h: 30,
+        };
+        let layout = compute_overlay_layout(&edge_target, 200, 28, single, 2, 4).unwrap();
+        assert!(layout.window_x + layout.pill_rect.x + layout.pill_rect.w <= single.right());
+        assert_eq!(scale_for_dpi(12, 96), 12);
+        assert_eq!(scale_for_dpi(12, 144), 18); // 150% DPI
+        assert_eq!(scale_for_dpi(12, 192), 24); // 200% DPI
+    }
+
+    #[test]
+    fn overlay_label_and_fingerprint_helpers() {
+        assert_eq!(format_overlay_label(3, "Click Save"), "3. Click Save");
+        assert_eq!(format_overlay_label(3, "3. Click Save"), "3. Click Save");
+        assert_eq!(format_overlay_label(3, "   "), "3.");
+
+        let a = Snapshot {
+            app: "notepad.exe".into(),
+            title: "Untitled".into(),
+            elements: vec![mk_el(1, "Text editor", Some("hello"), false)],
+            ..Default::default()
+        };
+        let mut b = a.clone();
+        assert_eq!(snapshot_fingerprint(&a), snapshot_fingerprint(&b));
+        assert!(snapshot_contains_text(&a, "HELLO"));
+        assert!(!snapshot_contains_text(&a, "goodbye"));
+        b.elements[0].value = Some("hello world".into());
+        assert_ne!(snapshot_fingerprint(&a), snapshot_fingerprint(&b));
+    }
+}

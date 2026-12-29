@@ -96,6 +96,9 @@ jobs:
       - name: Run tests
         run: cargo test --workspace
 
+      - name: Build Windows backend test examples (M1/M2)
+        run: cargo build --release -p windows-backend --examples
+
       - name: Build Windows binary and NSIS installer
         run: npx tauri build
 
@@ -106,4 +109,6 @@ jobs:
           if-no-files-found: error
           path: |
             target/release/ovr1d3.exe
+            target/release/examples/dump.exe
+            target/release/examples/guide_test.exe
             target/release/bundle/nsis/*.exe

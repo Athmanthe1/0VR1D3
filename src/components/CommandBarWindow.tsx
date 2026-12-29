@@ -3,28 +3,24 @@ import {
   type AppConfigSnapshot,
   MODE_OPTIONS,
   type Mode,
+  type TaskUpdate,
   formatError,
   ipc,
 } from "../lib/ipc";
 
-interface ChatDrawerState {
-  status: "idle" | "sending" | "reply" | "error";
-  model?: string;
-  provider?: string;
-  elapsedMs?: number;
-  text: string;
-  needsSettings?: boolean;
-}
+type DrawerState =
+  | { kind: "idle" }
+  | { kind: "task"; update: TaskUpdate }
+  | { kind: "error"; text: string; needsSettings?: boolean };
 
 export function CommandBarWindow() {
   const [config, setConfig] = useState<AppConfigSnapshot | null>(null);
   const [prompt, setPrompt] = useState("");
-  const [drawer, setDrawer] = useState<ChatDrawerState>({
-    status: "idle",
-    text: "",
-  });
+  const [drawer, setDrawer] = useState<DrawerState>({ kind: "idle" });
   const inputRef = useRef<HTMLInputElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
+
+  const isRunning = drawer.kind === "task" && drawer.update.status === "running";
 
   useEffect(() => {
     inputRef.current?.focus();
@@ -32,12 +28,18 @@ export function CommandBarWindow() {
     void ipc.getAppState().then((snap) => {
       if (mounted) setConfig(snap);
     });
-    const unlistenPromise = ipc.onStateChange((snap) => {
+    const unlistenState = ipc.onStateChange((snap) => {
       if (mounted) setConfig(snap);
+    });
+    const unlistenTask = ipc.onTaskUpdate((update) => {
+      if (mounted) {
+        setDrawer({ kind: "task", update });
+      }
     });
     return () => {
       mounted = false;
-      void unlistenPromise.then((u) => u());
+      void unlistenState.then((u) => u());
+      void unlistenTask.then((u) => u());
     };
   }, []);
 
@@ -45,12 +47,16 @@ export function CommandBarWindow() {
     function handleKeyDown(e: KeyboardEvent) {
       if (e.key === "Escape") {
         e.preventDefault();
-        void ipc.closeCommandBar();
+        if (isRunning) {
+          void ipc.stopTask();
+        } else {
+          void ipc.closeCommandBar();
+        }
       }
     }
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, []);
+  }, [isRunning]);
 
   useEffect(() => {
     const el = containerRef.current;
@@ -68,57 +74,58 @@ export function CommandBarWindow() {
     try {
       await ipc.setActiveMode(mode);
     } catch (err) {
-      setDrawer({
-        status: "error",
-        text: formatError(err),
-      });
+      setDrawer({ kind: "error", text: formatError(err) });
     }
   }
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
     const trimmed = prompt.trim();
-    if (!trimmed || drawer.status === "sending") return;
+    if (!trimmed || isRunning) return;
+
+    if (activeMode !== "DryRun" && activeMode !== "Guide") {
+      setDrawer({
+        kind: "error",
+        text: `${activeMode} mode is disabled until Step 5 (Stop/Approval) and Step 6 pass. Switch to Dry or Guide.`,
+      });
+      return;
+    }
 
     if (!hasKey) {
       setDrawer({
-        status: "error",
+        kind: "error",
         text: `No ${activeProvider === "gemini" ? "Gemini" : "Groq"} API key saved yet.`,
         needsSettings: true,
       });
       return;
     }
+
     if (!activeModel) {
       setDrawer({
-        status: "error",
+        kind: "error",
         text: "No model selected yet. Refresh models in Settings and pick one.",
         needsSettings: true,
       });
       return;
     }
 
-    const started = performance.now();
     setDrawer({
-      status: "sending",
-      provider: activeProvider,
-      model: activeModel,
-      text: "Waiting for response...",
+      kind: "task",
+      update: {
+        status: "running",
+        mode: activeMode,
+        previous_step: null,
+        active_step: "Reading active window...",
+        summary: `Starting ${activeMode} task...`,
+      },
     });
+
     try {
-      const reply = await ipc.sendTypedChat(activeProvider, activeModel, trimmed);
-      setDrawer({
-        status: "reply",
-        provider: activeProvider,
-        model: activeModel,
-        elapsedMs: Math.round(performance.now() - started),
-        text: reply,
-      });
+      await ipc.startTask(trimmed, activeMode);
       setPrompt("");
     } catch (err) {
       setDrawer({
-        status: "error",
-        provider: activeProvider,
-        model: activeModel,
+        kind: "error",
         text: formatError(err),
         needsSettings: true,
       });
@@ -140,7 +147,7 @@ export function CommandBarWindow() {
             aria-hidden="true"
             className="h-3 w-3 shrink-0 rounded-full transition-colors"
             style={
-              activeMode === "Drive"
+              activeMode === "Drive" || isRunning
                 ? { backgroundColor: "var(--accent-primary)" }
                 : {
                     border: "1.5px solid var(--text-muted)",
@@ -158,10 +165,11 @@ export function CommandBarWindow() {
             placeholder="Tell 0VR1D3 what to do..."
             autoComplete="off"
             spellCheck={false}
-            className="min-w-0 flex-1 bg-transparent text-[14px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
+            disabled={isRunning}
+            className="min-w-0 flex-1 bg-transparent text-[14px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none disabled:opacity-60"
           />
 
-          {/* Right 4-mode selector */}
+          {/* Right 4-mode selector (verbatim exec_core::types::Mode values) */}
           <div
             role="radiogroup"
             aria-label="Execution mode"
@@ -176,9 +184,10 @@ export function CommandBarWindow() {
                   type="button"
                   role="radio"
                   aria-checked={selected}
+                  disabled={isRunning}
                   title={`Mode: ${opt.value}`}
                   onClick={() => void handleModeSelect(opt.value)}
-                  className="rounded-md px-2 py-1 text-[11px] font-medium transition-colors focus-visible:outline-1 focus-visible:outline-[var(--accent-primary)]"
+                  className="rounded-md px-2 py-1 text-[11px] font-medium transition-colors focus-visible:outline-1 focus-visible:outline-[var(--accent-primary)] disabled:opacity-50"
                   style={
                     selected
                       ? isDrive
@@ -210,34 +219,87 @@ export function CommandBarWindow() {
           </span>
         </form>
 
-        {/* Compact response / status drawer */}
-        {drawer.status !== "idle" && (
-          <div className="border-t border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3.5 py-3">
-            <div className="mb-1.5 flex items-center justify-between gap-2 text-[11px]">
+        {/* Compact 3-line execution sub-drawer (docs/specs/interface.md §4) */}
+        {drawer.kind === "task" && (
+          <div className="border-t border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3.5 py-2.5 text-[12px]">
+            {/* Line 1: previous step / outline */}
+            <div className="flex h-5 items-center gap-2 text-[var(--text-secondary)]">
+              <span
+                aria-hidden="true"
+                className="w-3 shrink-0 text-center text-[11px] text-[var(--text-muted)]"
+              >
+                {drawer.update.previous_step ? "✓" : " "}
+              </span>
+              <span className="truncate">
+                {drawer.update.previous_step ?? `${drawer.update.mode} outline pending`}
+              </span>
+            </div>
+
+            {/* Line 2: active step + physical Stop button */}
+            <div className="flex h-6 items-center justify-between gap-2">
               <div className="flex min-w-0 items-center gap-2">
                 <span
                   aria-hidden="true"
-                  className="h-1.5 w-1.5 shrink-0 rounded-full"
+                  className="h-2 w-2 shrink-0 rounded-full"
                   style={{
                     backgroundColor:
-                      drawer.status === "error"
+                      drawer.update.status === "failed"
                         ? "var(--danger-matte)"
-                        : drawer.status === "sending"
-                          ? "var(--accent-primary)"
-                          : "rgba(255, 122, 69, 0.75)",
+                        : drawer.update.status === "stopped"
+                          ? "var(--text-muted)"
+                          : "var(--accent-primary)",
                   }}
                 />
-                <span className="font-mono-code truncate text-[var(--text-secondary)]">
-                  {drawer.model
-                    ? `${drawer.provider}/${drawer.model}`
-                    : activeProvider}
+                <span className="truncate font-medium text-[var(--text-primary)]">
+                  {drawer.update.active_step}
                 </span>
-                {drawer.elapsedMs !== undefined && (
-                  <span className="font-mono-code shrink-0 text-[var(--text-muted)]">
-                    {(drawer.elapsedMs / 1000).toFixed(2)}s
-                  </span>
-                )}
               </div>
+              {drawer.update.status === "running" ? (
+                <button
+                  type="button"
+                  onClick={() => void ipc.stopTask()}
+                  className="shrink-0 rounded border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] focus-visible:outline-1 focus-visible:outline-[var(--accent-primary)]"
+                >
+                  Stop
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setDrawer({ kind: "idle" })}
+                  className="shrink-0 text-[11px] text-[var(--text-muted)] hover:text-[var(--text-secondary)]"
+                >
+                  Dismiss
+                </button>
+              )}
+            </div>
+
+            {/* Line 3: status / final summary */}
+            <div className="flex h-5 items-center justify-between gap-2 text-[11px]">
+              <span
+                className="truncate"
+                style={{
+                  color:
+                    drawer.update.status === "failed"
+                      ? "#fda4af"
+                      : "var(--text-secondary)",
+                }}
+              >
+                {drawer.update.summary || `Running in ${drawer.update.mode} mode`}
+              </span>
+              <span className="font-mono-code shrink-0 text-[var(--text-muted)]">
+                {drawer.update.mode}
+              </span>
+            </div>
+          </div>
+        )}
+
+        {/* Inline error drawer */}
+        {drawer.kind === "error" && (
+          <div className="border-t border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3.5 py-2.5">
+            <div className="flex items-center justify-between gap-3">
+              <p className="min-w-0 truncate text-[12px] text-[#fda4af]">
+                {drawer.text}
+              </p>
               <div className="flex shrink-0 items-center gap-2">
                 {drawer.needsSettings && (
                   <button
@@ -250,24 +312,13 @@ export function CommandBarWindow() {
                 )}
                 <button
                   type="button"
-                  onClick={() => setDrawer({ status: "idle", text: "" })}
+                  onClick={() => setDrawer({ kind: "idle" })}
                   className="text-[11px] text-[var(--text-muted)] hover:text-[var(--text-secondary)]"
                 >
                   Dismiss
                 </button>
               </div>
             </div>
-            <p
-              className="max-h-44 overflow-y-auto text-[13px] leading-relaxed whitespace-pre-wrap"
-              style={{
-                color:
-                  drawer.status === "error"
-                    ? "#fda4af"
-                    : "var(--text-primary)",
-              }}
-            >
-              {drawer.text}
-            </p>
           </div>
         )}
       </div>

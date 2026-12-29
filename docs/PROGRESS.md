@@ -171,4 +171,46 @@
 - **Verification:** `cargo fmt --all -- --check` PASS, `cargo clippy --workspace --all-targets -- -D warnings` PASS (0 warnings), `cargo test --workspace` PASS (`exec-core`: 13, `planner`: 17, `windows-backend`: 2, `ovr1d3`/doc-tests: 0).
 
 ### Next Milestone
-- **Step 4:** `windows-backend` `observe()` + `DryRun` & `Guide` (Spec M1–M2) — after user re-runs the Gemini smoke test and verifies Windows CI build for Step 3.
+- **Step 4:** `windows-backend` `observe()` + `DryRun` & `Guide` (Spec M1–M2) — completed below.
+
+---
+
+## Step 4 — `windows-backend` `observe()`, `DryRun` & Native Win32 `GuideOverlay` (Spec M1–M2)
+**Status:** PASS on Linux host (all workspace gates green; Win32 API signatures verified directly against `windows 0.101.0` crate source; Windows MSVC CI build and runtime M1/M2 verification pending push).
+
+### Completed
+- **Phase 1 (`crates/windows-backend` — M1 read-only `observe()`):**
+  - Added `exec-core` dependency and exact `windows 0.101.0` features under `[target.'cfg(windows)'.dependencies]` (`Win32_Foundation`, `Win32_Graphics_Dwm`, `Win32_Graphics_Gdi`, `Win32_Security`, `Win32_Security_Credentials`, `Win32_System_Com`, `Win32_System_LibraryLoader`, `Win32_System_Ole`, `Win32_System_StationsAndDesktops`, `Win32_System_Threading`, `Win32_UI_Accessibility`, `Win32_UI_HiDpi`, `Win32_UI_WindowsAndMessaging`). Verified every Win32 signature, constant type, and `windows::core` / `windows-strings` API directly against unpacked crate source.
+  - `model.rs`: shared cross-platform caps (`MAX_ELEMENTS = 120`, `MAX_NAME_CHARS = 80`, `MAX_VALUE_CHARS = 200`, `MAX_WALK_NODES = 2_000`), Unicode-safe truncation, password redaction (`is_password = true => value = None`), `format_window_list` hiding blocked-window titles via `exec_core::policy::is_blocked_window`, `VirtualDesktop` normalization (negative multi-monitor coordinates), `compute_overlay_layout`, `scale_for_dpi`, `snapshot_fingerprint`, `snapshot_contains_text`, and `format_overlay_label`.
+  - `uia_worker.rs` (`#[cfg(windows)]`): Per-Monitor DPI Aware V2 initialization, dedicated COM MTA worker thread (`CoInitializeEx(None, COINIT_MULTITHREADED)` + `CoCreateInstance(&CUIAutomation, None, CLSCTX_ALL)`), strict **3-second timeout** per call with wedged-thread abandonment and fresh-thread respawn, lock screen / UAC desktop accessibility check (`OpenInputDesktop` + `UOI_NAME == "Default"`), process token elevation detection (`OpenProcessToken` + `TokenElevation`, fail-closed on `ERROR_ACCESS_DENIED`), UWP `ApplicationFrameHost.exe` unwrapping for Calculator/Settings, runtime ID `key` extraction via `GetRuntimeId` `SAFEARRAY`, blocked/own/elevated element-walk skipping, `list_windows` (filtering cloaked windows via `DWMWA_CLOAKED`), `focus_window`, target window tracking (ignoring 0VR1D3's own windows and switching on new dialogs from the same PID), and `set_window_exclude_from_capture` (`WDA_EXCLUDEFROMCAPTURE`).
+  - `backend.rs`: cross-platform `WindowsBackend` implementing `exec_core::engine::Backend` with read-only Step 4 scope (`observe`, `list_windows`, `focus_window`, `wait_for`, and `point_at` only; all write/input actions explicitly rejected—zero `SendInput` or UIA invoke/set_value wired).
+- **Phase 2 (`crates/windows-backend` — M2 native Win32 `GuideOverlay`):**
+  - `guide_overlay.rs` (`#[cfg(windows)]`): pure Win32 layered click-through window (`WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW`) with `WDA_EXCLUDEFROMCAPTURE`, dedicated message-pump thread, 32-bit premultiplied BGRA DIB rendering (`2px #FF7A45` box + `rgba(255,122,69,0.08)` inner tint + `#161619` pill label with `1px #FF7A45` border and `#F4F4F5` text rendered via isolated alpha-coverage scratch DIB), monitor-aware DPI scaling (`MonitorFromPoint` + `GetDpiForMonitor`), and multi-monitor negative coordinate support.
+  - `Guide` mode `perform(Action::PointAt)` displays the overlay, polls `observe()` every ~300 ms up to 60 s checking `cancel` every 50 ms, and hides the overlay before returning.
+- **Phase 3 (Examples, Tauri Wiring, UI & CI):**
+  - Added standalone test examples `crates/windows-backend/examples/dump.rs` (M1) and `crates/windows-backend/examples/guide_test.rs` (M2).
+  - Updated `.github/workflows/ci.yml` (`windows-build`) to build `dump.exe` and `guide_test.exe` (`cargo build --release -p windows-backend --examples`) and upload them in `ovr1d3-windows-x86_64`.
+  - Updated `src-tauri/src/lib.rs` to enable Per-Monitor DPI Aware V2 at startup, apply `WDA_EXCLUDEFROMCAPTURE` to `OrbWindow`, `CommandBarWindow`, and `SettingsWindow` (using `isize` HWND bridge across `tauri`'s `windows 0.62` and `windows-backend`'s `windows 0.101`), and add `start_task` / `stop_task` running `exec_core::engine::run` on a dedicated background thread for `DryRun` and `Guide` only.
+  - Updated `src/lib/ipc.ts` and `src/components/CommandBarWindow.tsx` with the compact 3-line execution sub-drawer (previous step `✓`, active step + `Stop` button, status/mode) and clear guard for `Background`/`Drive` modes.
+- **Phase 4 (Cross-Platform Tests):**
+  - Added 7 unit tests in `crates/windows-backend/src/model.rs` (element/name/value capping with UTF-8, password redaction, blocked-window title hiding in `list_windows`, negative virtual-desktop normalization, overlay layout with negative monitor and top-edge flip, right-edge clamping & DPI scaling, label & fingerprint helpers).
+  - Added 2 tests in `crates/windows-backend/src/backend.rs` (`windows_backend_blocks_write_actions_in_step_4`, `dry_run_and_guide_engine_integration`).
+
+### Verification Summary (Linux Host — Fedora 45)
+- `cargo fmt --all -- --check`: **PASS** (exit 0)
+- `cargo clippy --workspace --all-targets -- -D warnings`: **PASS** (0 warnings; no issues found)
+- `cargo test --workspace`: **PASS** (`41 passed; 0 failed`)
+  - `exec-core`: `13 passed; 0 failed; 0 ignored`
+  - `planner`: `17 passed; 0 failed; 0 ignored`
+  - `windows-backend`: `11 passed; 0 failed; 0 ignored`
+  - `ovr1d3` / `ovr1d3_lib` / doc-tests: `0 passed; 0 failed`
+- `npx tsc --noEmit`: **PASS** (0 errors)
+- `npm run build`: **PASS** (`vite build` succeeded in 260ms; `dist/assets/index-Cp-TxpaO.js 355.31 kB`)
+
+### Open Issues / Notes
+- Windows MSVC compilation (`uia_worker.rs`, `guide_overlay.rs`, `dump.exe`, `guide_test.exe`, `ovr1d3.exe`) and runtime testing at 100%/150% DPI & dual monitors await pushing to GitHub Actions CI and running the `ovr1d3-windows-x86_64` artifact on Windows.
+- `cargo-xwin` is not installed on this Linux host; Win32 signatures were checked directly against `windows-0.101.0` crate source in `~/.cargo/registry/src/`.
+- Step 3's `rustls::crypto::ring::default_provider()` deprecation note still applies.
+
+### Next Milestone
+- After pushing and confirming Windows CI + M1 (`dump.exe`) & M2 (`guide_test.exe`) runtime checks on Windows: **Step 5** — Hooks, Stop (`Esc ×2`), Pause, and Physical Approval Card (Spec M3).
