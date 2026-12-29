@@ -117,6 +117,9 @@ fn map_http_error(
             message,
         };
     }
+    if status == StatusCode::NOT_FOUND {
+        return ConnectorError::ModelUnavailable { provider, message };
+    }
     ConnectorError::BadResponse(format!("{provider} HTTP {}: {message}", status.as_u16()))
 }
 
@@ -155,26 +158,57 @@ fn is_usable_gemini_model(id: &str, methods: &[String]) -> bool {
         "computer-use",
         "deep-research",
         "-image",
+        "transcribe",
         "antigravity",
         "interactions",
     ];
     !EXCLUDE.iter().any(|pat| lower.contains(pat))
 }
 
-fn gemini_model_rank(id: &str) -> (u8, String) {
-    let lower = id.to_lowercase();
-    let tier = if lower.starts_with("gemini-") {
-        if lower.contains("preview") || lower.contains("exp") {
-            1
-        } else {
-            0
-        }
-    } else if lower.starts_with("gemma-") {
-        2
-    } else {
-        3
+fn parse_model_version(lower: &str) -> (u32, u32) {
+    let rest = lower
+        .strip_prefix("gemini-")
+        .or_else(|| lower.strip_prefix("gemma-"))
+        .unwrap_or(lower);
+    let mut parts = rest.split('-');
+    let Some(first) = parts.next() else {
+        return (0, 0);
     };
-    (tier, lower)
+    let mut nums = first.split('.');
+    let major = nums.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+    let minor = nums.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+    (major, minor)
+}
+
+fn gemini_model_rank(id: &str) -> (u8, std::cmp::Reverse<(u32, u32)>, u8, u8, String) {
+    let lower = id.to_lowercase();
+    let family_tier = if lower.starts_with("gemini-") {
+        0
+    } else if lower.starts_with("gemma-") {
+        1
+    } else {
+        2
+    };
+    let version = parse_model_version(&lower);
+    let stability_tier = if lower.contains("preview") || lower.contains("exp") {
+        1
+    } else {
+        0
+    };
+    let variant_tier = if lower.contains("lite") {
+        2
+    } else if lower.contains("flash") {
+        0
+    } else {
+        1
+    };
+    (
+        family_tier,
+        std::cmp::Reverse(version),
+        stability_tier,
+        variant_tier,
+        lower,
+    )
 }
 
 fn gemini_supports_vision(id: &str) -> bool {

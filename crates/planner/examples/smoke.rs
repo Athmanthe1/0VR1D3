@@ -8,10 +8,15 @@ use exec_core::engine::Turn;
 use exec_core::types::{Element, Mode, Snapshot};
 use planner::{ApiKey, Connector, ConnectorError, Provider, ProviderTarget};
 
-fn is_unsupported_api_400(err: &ConnectorError) -> bool {
-    matches!(err, ConnectorError::BadResponse(msg)
-        if msg.contains("HTTP 400")
-            && (msg.contains("Interactions API") || msg.to_lowercase().contains("not support")))
+fn is_retryable_model_error(err: &ConnectorError) -> bool {
+    match err {
+        ConnectorError::ModelUnavailable { .. } => true,
+        ConnectorError::BadResponse(msg) => {
+            msg.contains("HTTP 400")
+                && (msg.contains("Interactions API") || msg.to_lowercase().contains("not support"))
+        }
+        _ => false,
+    }
 }
 
 fn synthetic_notepad_screen() -> Snapshot {
@@ -94,7 +99,7 @@ fn main() {
             }
         };
 
-        // 2. Live chat_once (fall back to next listed model only on unsupported-API 400)
+        // 2. Live chat_once (fall back to next listed model only on 400 unsupported API or 404 unavailable)
         let mut chosen_model: Option<String> = None;
         for m in models.iter().take(5) {
             print!("[TEST] {provider} chat_once ({}) ... ", m.id);
@@ -105,8 +110,8 @@ fn main() {
                     chosen_model = Some(m.id.clone());
                     break;
                 }
-                Err(e) if is_unsupported_api_400(&e) => {
-                    println!("SKIP (unsupported API for chat_once: {e}); trying next listed model");
+                Err(e) if is_retryable_model_error(&e) => {
+                    println!("SKIP ({e}); trying next listed model");
                 }
                 Err(e) => {
                     println!("FAIL -> {e}");

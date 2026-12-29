@@ -142,6 +142,9 @@ pub enum ConnectorError {
     #[error("Network error: {0}")]
     Network(String),
 
+    #[error("{provider} model unavailable: {message}")]
+    ModelUnavailable { provider: Provider, message: String },
+
     #[error("Unexpected provider response: {0}")]
     BadResponse(String),
 

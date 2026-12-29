@@ -136,5 +136,16 @@
 - **Note on Groq count:** `OpenAiCompatBackend::list_models` never dropped `/` IDs; `allam-2-7b` appeared first previously solely due to alphabetical sorting. Printing the first 10 filtered IDs in `smoke.rs` makes the exact live model list visible.
 - **Verification:** `cargo fmt --all -- --check` PASS, `cargo clippy --workspace --all-targets -- -D warnings` PASS (0 warnings), `cargo test --workspace` PASS (`exec-core`: 13, `planner`: 10, `windows-backend`: 2, `ovr1d3`/doc-tests: 0).
 
+### Gemini Version Sorting, Transcribe Filter & 404 Fix (Step 3 follow-up)
+- **Live smoke status:** Groq passed 100% (`chat_once` + `plan_next_action` + invalid key). Gemini hit HTTP 404 on older `gemini-2.5-flash` and listed `gemini-3.5-transcribe`.
+- **`crates/planner/src/providers.rs`:**
+  - Excluded `transcribe` models from Gemini's chat/planner list (reserved for Step 8 voice).
+  - Updated `gemini_model_rank` with numeric `(major, minor)` version parsing to sort newest-first (descending version), preferring `gemini-*` over `gemma-*`, stable over `preview`/`exp`, and standard `flash` ahead of general/`lite`.
+  - Mapped HTTP `404` (`StatusCode::NOT_FOUND`) to `ConnectorError::ModelUnavailable { provider, message }`.
+- **`crates/planner/src/types.rs`:** Added `ConnectorError::ModelUnavailable`.
+- **`crates/planner/examples/smoke.rs`:** Falls back to the next listed model (up to 5 attempts) on `ModelUnavailable` (404) or unsupported-API 400 errors, logging why, then runs `plan_next_action` on the working model.
+- **`crates/planner/src/tests.rs`:** Expanded `gemini_lists_and_filters_usable_models` (`3.8`/`3.5` sorted ahead of `2.5`; `gemini-3.5-transcribe` excluded) and added `http_404_maps_to_model_unavailable`.
+- **Verification:** `cargo fmt --all -- --check` PASS, `cargo clippy --workspace --all-targets -- -D warnings` PASS (0 warnings), `cargo test --workspace` PASS (`exec-core`: 13, `planner`: 11, `windows-backend`: 2, `ovr1d3`/doc-tests: 0).
+
 ### Next Milestone
-- **Step 4:** `windows-backend` `observe()` + `DryRun` & `Guide` (Spec M1–M2) — after user runs the updated live smoke test and verifies Windows CI build for Step 3.
+- **Step 4:** `windows-backend` `observe()` + `DryRun` & `Guide` (Spec M1–M2) — after user re-runs the Gemini smoke test and verifies Windows CI build for Step 3.

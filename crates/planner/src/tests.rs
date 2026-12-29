@@ -288,6 +288,27 @@ fn gemini_lists_and_filters_usable_models() {
                     "name": "models/deep-research-pro-preview",
                     "displayName": "Deep Research",
                     "supportedGenerationMethods": ["generateContent"]
+                },
+                {
+                    "name": "models/gemini-3.5-transcribe",
+                    "displayName": "Gemini 3.5 Transcribe",
+                    "supportedGenerationMethods": ["generateContent"]
+                },
+                {
+                    "name": "models/gemini-3.5-flash-lite",
+                    "displayName": "Gemini 3.5 Flash Lite",
+                    "supportedGenerationMethods": ["generateContent"]
+                },
+                {
+                    "name": "models/gemini-3.8-flash",
+                    "displayName": "Gemini 3.8 Flash",
+                    "inputTokenLimit": 1048576,
+                    "supportedGenerationMethods": ["generateContent"]
+                },
+                {
+                    "name": "models/gemini-3.8-pro-preview",
+                    "displayName": "Gemini 3.8 Pro Preview",
+                    "supportedGenerationMethods": ["generateContent"]
                 }
             ]
         }),
@@ -302,12 +323,15 @@ fn gemini_lists_and_filters_usable_models() {
     assert_eq!(
         ids,
         vec![
+            "gemini-3.8-flash",
+            "gemini-3.8-pro-preview",
+            "gemini-3.5-flash-lite",
             "gemini-2.5-flash",
             "gemini-2.5-pro-preview",
             "gemma-3-27b-it"
         ]
     );
-    assert_eq!(models[0].display_name, "Gemini 2.5 Flash");
+    assert_eq!(models[0].display_name, "Gemini 3.8 Flash");
     assert!(models[0].supports_vision);
     assert_eq!(models[0].context_window, Some(1048576));
 
@@ -739,4 +763,33 @@ fn all_14_tools_have_schemas_and_parse() {
         parse_action("screenshot", json!(null)).unwrap(),
         Action::Screenshot
     );
+}
+
+#[test]
+fn http_404_maps_to_model_unavailable() {
+    let srv = MockServer::start(vec![MockResponse::json(
+        404,
+        "Not Found",
+        json!({
+            "error": {
+                "message": "This model models/gemini-2.5-flash is no longer available to new users."
+            }
+        }),
+    )]);
+    let conn = connector_for(&[(Provider::Gemini, srv.base_url.clone())]);
+    let err = rt()
+        .block_on(conn.chat_once(
+            Provider::Gemini,
+            "gemini-2.5-flash",
+            &ApiKey::new("test-key"),
+            "hi",
+        ))
+        .expect_err("404 must return ModelUnavailable");
+    assert!(matches!(
+        err,
+        ConnectorError::ModelUnavailable {
+            provider: Provider::Gemini,
+            ..
+        }
+    ));
 }
