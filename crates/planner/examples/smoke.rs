@@ -99,7 +99,7 @@ fn main() {
             }
         };
 
-        // 2. Live chat_once (fall back to next listed model only on 400 unsupported API or 404 unavailable)
+        // 2. Live chat_once (fall back to next listed model on 400 unsupported API, 404, or limit:0 429)
         let mut chosen_model: Option<String> = None;
         for m in models.iter().take(5) {
             print!("[TEST] {provider} chat_once ({}) ... ", m.id);

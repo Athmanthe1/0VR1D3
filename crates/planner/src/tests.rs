@@ -793,3 +793,103 @@ fn http_404_maps_to_model_unavailable() {
         }
     ));
 }
+
+#[test]
+fn gemini_429_limit_zero_maps_to_model_unavailable_while_normal_429_stays_rate_limited() {
+    let srv = MockServer::start(vec![
+        MockResponse::json(
+            429,
+            "Too Many Requests",
+            json!({
+                "error": {
+                    "message": "Quota exceeded for metric: generate_content_free_tier_requests, limit: 0, model: gemini-4-carbon"
+                }
+            }),
+        ),
+        MockResponse::json_retry_after(
+            json!({
+                "error": {
+                    "message": "Quota exceeded for metric: generate_content_free_tier_requests, limit: 15"
+                }
+            }),
+            "20",
+        ),
+    ]);
+    let conn = connector_for(&[(Provider::Gemini, srv.base_url.clone())]);
+    let key = ApiKey::new("test-key");
+
+    let e1 = rt()
+        .block_on(conn.chat_once(Provider::Gemini, "gemini-4-carbon", &key, "hi"))
+        .expect_err("limit: 0 must map to ModelUnavailable");
+    match e1 {
+        ConnectorError::ModelUnavailable { provider, message } => {
+            assert_eq!(provider, Provider::Gemini);
+            assert!(message.to_lowercase().contains("paid tier"));
+        }
+        other => panic!("expected ModelUnavailable, got {other:?}"),
+    }
+
+    let e2 = rt()
+        .block_on(conn.chat_once(Provider::Gemini, "gemini-4-helium", &key, "hi"))
+        .expect_err("normal 429 must map to RateLimited");
+    assert!(matches!(
+        e2,
+        ConnectorError::RateLimited {
+            provider: Provider::Gemini,
+            retry_after_secs: Some(20),
+            ..
+        }
+    ));
+}
+
+#[test]
+fn gemini_ranks_free_tier_fast_families_ahead_of_paid_reasoning_tiers() {
+    let srv = MockServer::start(vec![MockResponse::json(
+        200,
+        "OK",
+        json!({
+            "models": [
+                {
+                    "name": "models/gemini-4-argon",
+                    "supportedGenerationMethods": ["generateContent"]
+                },
+                {
+                    "name": "models/gemini-4-carbon",
+                    "supportedGenerationMethods": ["generateContent"]
+                },
+                {
+                    "name": "models/gemini-4-neon",
+                    "supportedGenerationMethods": ["generateContent"]
+                },
+                {
+                    "name": "models/gemini-4-hydrogen",
+                    "supportedGenerationMethods": ["generateContent"]
+                },
+                {
+                    "name": "models/gemini-4-helium",
+                    "supportedGenerationMethods": ["generateContent"]
+                },
+                {
+                    "name": "models/gemini-3.5-flash-lite",
+                    "supportedGenerationMethods": ["generateContent"]
+                }
+            ]
+        }),
+    )]);
+    let conn = connector_for(&[(Provider::Gemini, srv.base_url.clone())]);
+    let models = rt()
+        .block_on(conn.list_models(Provider::Gemini, &ApiKey::new("test-key")))
+        .expect("list models");
+    let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        vec![
+            "gemini-4-helium",
+            "gemini-4-hydrogen",
+            "gemini-4-carbon",
+            "gemini-4-neon",
+            "gemini-4-argon",
+            "gemini-3.5-flash-lite"
+        ]
+    );
+}

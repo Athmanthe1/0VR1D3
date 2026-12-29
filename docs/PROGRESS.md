@@ -147,5 +147,14 @@
 - **`crates/planner/src/tests.rs`:** Expanded `gemini_lists_and_filters_usable_models` (`3.8`/`3.5` sorted ahead of `2.5`; `gemini-3.5-transcribe` excluded) and added `http_404_maps_to_model_unavailable`.
 - **Verification:** `cargo fmt --all -- --check` PASS, `cargo clippy --workspace --all-targets -- -D warnings` PASS (0 warnings), `cargo test --workspace` PASS (`exec-core`: 13, `planner`: 11, `windows-backend`: 2, `ovr1d3`/doc-tests: 0).
 
+### `limit: 0` Paid-Tier Detection & Gemini Family Priority (Step 3 follow-up)
+- **Live smoke status:** Groq 100% PASS; Gemini `/models` + 404 skip working, but `gemini-4-carbon` returned HTTP 429 with `limit: 0` on Free Tier keys.
+- **`crates/planner/src/providers.rs`:**
+  - Added `is_zero_quota_error` to classify Gemini HTTP 429 errors containing `limit: 0` (or `quota_limit_value: "0"`) as `ConnectorError::ModelUnavailable` (`"This model requires a paid tier on your API key (...)"`) while keeping real RPM/TPM/RPD limits as `ConnectorError::RateLimited`.
+  - Updated `gemini_model_rank` variant tiers so fast/free-tier-friendly families (`helium`, `hydrogen`, `flash` > `flash-lite` > general) rank ahead of paid-only heavy reasoning tiers (`neon`, `carbon`) and deprecated tiers (`argon`). All models remain selectable in Settings.
+- **`crates/planner/examples/smoke.rs`:** Updated comment noting `limit: 0` 429 skipping via `ModelUnavailable` (up to 5 attempts).
+- **`crates/planner/src/tests.rs`:** Added `gemini_429_limit_zero_maps_to_model_unavailable_while_normal_429_stays_rate_limited` and `gemini_ranks_free_tier_fast_families_ahead_of_paid_reasoning_tiers`.
+- **Verification:** `cargo fmt --all -- --check` PASS, `cargo clippy --workspace --all-targets -- -D warnings` PASS (0 warnings), `cargo test --workspace` PASS (`exec-core`: 13, `planner`: 13, `windows-backend`: 2, `ovr1d3`/doc-tests: 0).
+
 ### Next Milestone
 - **Step 4:** `windows-backend` `observe()` + `DryRun` & `Guide` (Spec M1–M2) — after user re-runs the Gemini smoke test and verifies Windows CI build for Step 3.

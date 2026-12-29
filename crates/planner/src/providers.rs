@@ -85,6 +85,16 @@ fn extract_error_message(body: &str) -> String {
     }
 }
 
+fn is_zero_quota_error(message: &str, body: &str) -> bool {
+    let lower_msg = message.to_lowercase();
+    let lower_body = body.to_lowercase();
+    lower_msg.contains("limit: 0")
+        || lower_msg.contains("limit:0")
+        || lower_body.contains("limit: 0")
+        || lower_body.contains("\"quota_limit_value\":\"0\"")
+        || lower_body.contains("\"quota_limit_value\": \"0\"")
+}
+
 fn map_http_error(
     provider: Provider,
     status: StatusCode,
@@ -111,6 +121,12 @@ fn map_http_error(
         return ConnectorError::InvalidKey(format!("{provider} rejected the API key: {message}"));
     }
     if status == StatusCode::TOO_MANY_REQUESTS {
+        if provider == Provider::Gemini && is_zero_quota_error(&message, body) {
+            return ConnectorError::ModelUnavailable {
+                provider,
+                message: format!("This model requires a paid tier on your API key ({message})"),
+            };
+        }
         return ConnectorError::RateLimited {
             provider,
             retry_after_secs: parse_retry_after(retry_after),
@@ -195,12 +211,16 @@ fn gemini_model_rank(id: &str) -> (u8, std::cmp::Reverse<(u32, u32)>, u8, u8, St
     } else {
         0
     };
-    let variant_tier = if lower.contains("lite") {
-        2
-    } else if lower.contains("flash") {
+    let variant_tier = if lower.contains("argon") {
+        4
+    } else if lower.contains("neon") || lower.contains("carbon") {
+        3
+    } else if lower.contains("lite") {
+        1
+    } else if lower.contains("helium") || lower.contains("hydrogen") || lower.contains("flash") {
         0
     } else {
-        1
+        2
     };
     (
         family_tier,
