@@ -1,7 +1,7 @@
 # 0VR1D3 Progress Log
 
 ## Step 1 — Repo Cleanup, Toolchain, Skills, Workspace Scaffold & Windows CI
-**Status:** PASS on Linux host (all workspace gates green); pushing to `origin main` for GitHub Actions verification of `linux-check` and `windows-build`.
+**Status:** PASS (Linux host and GitHub Actions CI green).
 
 ### Completed
 - **Phase 0 (Repo path cleanup):**
@@ -54,5 +54,33 @@
 - Minor placeholder alignment for future UI milestone: `OrbWindow` in `src-tauri/tauri.conf.json` is `220×220` (`interface.md` specifies `180×140`), and `VoiceOrbState` uses `working | paused` instead of `thinking | speaking`.
 - Windows runtime checks have **not** been run yet (Linux host). Verify the `windows-build` CI artifact on Windows once pushed.
 
+---
+
+## Step 2 — `crates/exec-core` (Spec M0)
+**Status:** PASS on Linux host (all workspace gates green; 13/13 unit tests passing).
+
+### Completed
+- Implemented `crates/exec-core` per `docs/specs/execution.md` with zero Windows or Tauri dependencies (`serde` `1.0.230` with `derive` and `serde_json` `1.0.157` from existing `Cargo.lock`):
+  - `crates/exec-core/Cargo.toml` (workspace version/edition/license inherited + `serde`, `serde_json`)
+  - `crates/exec-core/src/lib.rs`
+  - `crates/exec-core/src/types.rs` (`Mode`, `Rect`, `Element`, `Snapshot`, `Direction`, `Action` with `deny_unknown_fields`, `Outcome`)
+  - `crates/exec-core/src/policy.rs` (`Verdict`, `Config`, `is_blocked_window`, `mode_allows`, `check`)
+  - `crates/exec-core/src/engine.rs` (`Backend`, `Turn`, `Planner`, `Human`, `TaskResult`, `describe`, `retarget`, `check_after_reread`, `redact`, `run`)
+  - `crates/exec-core/src/tests.rs` (11 base tests from spec + 2 dedicated extra safety tests)
+- **Deviations / notes vs verbatim spec snippet (no behavior changes):**
+  - Collapsed identical `Allow` branches in `policy::check` (`PressKeys`) to satisfy `clippy::if_same_then_else` on `clippy 0.1.101` (`-D warnings`).
+  - Changed `retarget` to `pub(crate)` and extracted the re-read `Verdict::Block` / unapproved `Verdict::Ask` check into `pub(crate) fn check_after_reread` so `src/tests.rs` can directly unit-test the defense-in-depth `Allow -> Ask` guard (with current `policy::check` rules, `retarget` already pins `app`, `title`, `role`, `name`, `is_password`, and `enabled`, making `Allow -> Ask` unreachable solely through `engine::run`).
+  - Formatted files with `cargo fmt --all`.
+
+### Verification Summary (Linux Host — Fedora 45)
+- `cargo fmt --all -- --check`: **PASS** (exit 0)
+- `cargo clippy --workspace --all-targets -- -D warnings`: **PASS** (0 warnings; `Finished dev profile`)
+- `cargo test --workspace`: **PASS** (`exec-core`: `13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out`; all other workspace crates & doc-tests: `0 passed; 0 failed`)
+  - 11 base tests: `background_mode_cannot_press_keys`, `declined_send_never_runs`, `dry_run_executes_nothing`, `nothing_runs_if_the_button_changed_during_approval`, `password_field_is_blocked_even_if_user_would_approve`, `programs_and_trash_ask_first`, `repeated_action_ends_the_task`, `risk_rules`, `shell_window_is_hidden_from_the_model_and_untouchable`, `stop_prevents_any_action`, `tool_calls_parse`.
+  - 2 dedicated extra safety tests: `retarget_rejects_element_that_became_password` (direct `retarget()` checks in both directions for `SetText` + end-to-end `engine::run` check with `PointAt`, which `policy::check` allows on password fields), `unapproved_ask_after_reread_is_blocked` (verifies `check_after_reread` rejects unapproved `Verdict::Ask` and `Verdict::Block`, while allowing already-approved `Verdict::Ask` and `Verdict::Allow`).
+
+### Open Issues / Notes
+- Same Step 1 notes still apply (`cargo-xwin` not yet installed, `rtk` plugin rule layout, future `OrbWindow` / `VoiceOrbState` alignment, and Windows runtime checks deferred to Windows CI / hardware).
+
 ### Next Milestone
-- **Step 2:** Implement `crates/exec-core` Spec M0 per `docs/specs/execution.md` (awaiting user go-ahead).
+- **Step 3:** `crates/planner` connector + typed Command Bar (awaiting user review and go-ahead).
