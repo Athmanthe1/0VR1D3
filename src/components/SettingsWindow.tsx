@@ -1,0 +1,396 @@
+import { type FormEvent, useEffect, useState } from "react";
+import {
+  type AppConfigSnapshot,
+  type ModelInfo,
+  PROVIDER_OPTIONS,
+  type Provider,
+  formatError,
+  ipc,
+} from "../lib/ipc";
+
+interface Feedback {
+  tone: "ok" | "error" | "info";
+  message: string;
+}
+
+export function SettingsWindow() {
+  const [config, setConfig] = useState<AppConfigSnapshot | null>(null);
+  const [provider, setProvider] = useState<Provider>("gemini");
+  const [apiKeyInput, setApiKeyInput] = useState("");
+  const [modelsByProvider, setModelsByProvider] = useState<
+    Partial<Record<Provider, ModelInfo[]>>
+  >({});
+  const [busy, setBusy] = useState<string | null>(null);
+  const [feedback, setFeedback] = useState<Feedback | null>(null);
+
+  useEffect(() => {
+    document.body.classList.add("settings-surface");
+    let mounted = true;
+    void ipc.getAppState().then((snap) => {
+      if (!mounted) return;
+      setConfig(snap);
+      setProvider(snap.active_provider);
+    });
+    const unlistenPromise = ipc.onStateChange((snap) => {
+      if (mounted) setConfig(snap);
+    });
+    return () => {
+      mounted = false;
+      document.body.classList.remove("settings-surface");
+      void unlistenPromise.then((u) => u());
+    };
+  }, []);
+
+  const hasKey = Boolean(config?.key_status[provider]);
+  const liveModels = modelsByProvider[provider] ?? [];
+  const visionModels = liveModels.filter((m) => m.supports_vision);
+  const selectedPlanner = config?.planner_models[provider] ?? "";
+  const selectedVision = config?.vision_models[provider] ?? "";
+  const providerLabel = provider === "gemini" ? "Gemini" : "Groq";
+
+  async function selectProvider(next: Provider) {
+    setProvider(next);
+    setApiKeyInput("");
+    setFeedback(null);
+    try {
+      await ipc.setActiveProvider(next);
+    } catch (err) {
+      setFeedback({ tone: "error", message: formatError(err) });
+    }
+  }
+
+  async function handleSaveKey(e: FormEvent) {
+    e.preventDefault();
+    const raw = apiKeyInput.trim();
+    if (!raw) {
+      setFeedback({ tone: "error", message: "Enter an API key before saving." });
+      return;
+    }
+    setBusy("save");
+    setFeedback(null);
+    try {
+      await ipc.saveApiKey(provider, raw);
+      // Clear key from React state immediately after submission to Rust.
+      setApiKeyInput("");
+      setFeedback({
+        tone: "ok",
+        message: `${providerLabel} key saved. Click Test Key or Refresh Models to verify.`,
+      });
+    } catch (err) {
+      setFeedback({ tone: "error", message: formatError(err) });
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function handleDeleteKey() {
+    setBusy("delete");
+    setFeedback(null);
+    try {
+      await ipc.deleteApiKey(provider);
+      setModelsByProvider((prev) => ({ ...prev, [provider]: [] }));
+      setFeedback({ tone: "info", message: `${providerLabel} key removed.` });
+    } catch (err) {
+      setFeedback({ tone: "error", message: formatError(err) });
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function handleTestKey() {
+    setBusy("test");
+    setFeedback(null);
+    try {
+      const count = await ipc.testProviderKey(provider);
+      setFeedback({
+        tone: "ok",
+        message: `${providerLabel} key verified (${count} usable models available).`,
+      });
+    } catch (err) {
+      setFeedback({ tone: "error", message: formatError(err) });
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function handleRefreshModels() {
+    setBusy("refresh");
+    setFeedback(null);
+    try {
+      const models = await ipc.listProviderModels(provider);
+      setModelsByProvider((prev) => ({ ...prev, [provider]: models }));
+      if (models.length === 0) {
+        setFeedback({
+          tone: "error",
+          message: `${providerLabel} returned no usable chat/vision models.`,
+        });
+        return;
+      }
+      const nextPlanner = models.some((m) => m.id === selectedPlanner)
+        ? selectedPlanner
+        : models[0].id;
+      const visionPool = models.filter((m) => m.supports_vision);
+      const nextVision = visionPool.some((m) => m.id === selectedVision)
+        ? selectedVision
+        : (visionPool[0]?.id ?? null);
+      await ipc.setActiveModels(provider, nextPlanner, nextVision);
+      setFeedback({
+        tone: "ok",
+        message: `Loaded ${models.length} live ${providerLabel} models.`,
+      });
+    } catch (err) {
+      setFeedback({ tone: "error", message: formatError(err) });
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function handleModelChange(
+    kind: "planner" | "vision",
+    value: string,
+  ) {
+    const nextPlanner = kind === "planner" ? value || null : selectedPlanner || null;
+    const nextVision = kind === "vision" ? value || null : selectedVision || null;
+    try {
+      await ipc.setActiveModels(provider, nextPlanner, nextVision);
+    } catch (err) {
+      setFeedback({ tone: "error", message: formatError(err) });
+    }
+  }
+
+  return (
+    <main className="mx-auto max-w-2xl space-y-6 p-6 text-[var(--text-primary)]">
+      <header className="flex items-end justify-between border-b border-[var(--border-hairline)] pb-4">
+        <div>
+          <h1 className="text-[16px] font-semibold tracking-tight">Settings</h1>
+          <p className="mt-1 text-[12px] text-[var(--text-secondary)]">
+            Configure your live model provider and verify typed responses.
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={() => void ipc.openCommandBar()}
+          className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 py-1.5 text-[12px] text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+        >
+          Open Command Bar
+        </button>
+      </header>
+
+      {/* Section 1: Providers & API Keys */}
+      <section className="space-y-4 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-5">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="text-[14px] font-medium">Providers & API Keys</h2>
+            <p className="mt-0.5 text-[12px] text-[var(--text-secondary)]">
+              Storage: {config?.secret_backend ?? "Checking..."}
+            </p>
+          </div>
+          <div
+            role="radiogroup"
+            aria-label="Provider"
+            className="flex items-center rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-0.5"
+          >
+            {PROVIDER_OPTIONS.map((opt) => {
+              const selected = provider === opt.value;
+              return (
+                <button
+                  key={opt.value}
+                  type="button"
+                  role="radio"
+                  aria-checked={selected}
+                  onClick={() => void selectProvider(opt.value)}
+                  className="rounded-md px-3 py-1 text-[12px] font-medium transition-colors"
+                  style={
+                    selected
+                      ? {
+                          backgroundColor: "rgba(255, 122, 69, 0.15)",
+                          color: "var(--accent-primary)",
+                        }
+                      : { color: "var(--text-secondary)" }
+                  }
+                >
+                  {opt.label}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        <form onSubmit={(e) => void handleSaveKey(e)} className="space-y-2">
+          <div className="flex items-center justify-between">
+            <label
+              htmlFor="provider-api-key"
+              className="text-[12px] text-[var(--text-secondary)]"
+            >
+              {providerLabel} API key
+            </label>
+            <span
+              className="font-mono-code text-[11px]"
+              style={{
+                color: hasKey
+                  ? "var(--accent-primary)"
+                  : "var(--text-muted)",
+              }}
+            >
+              {hasKey ? "key saved" : "not configured"}
+            </span>
+          </div>
+          <div className="flex gap-2">
+            <input
+              id="provider-api-key"
+              type="password"
+              value={apiKeyInput}
+              onChange={(e) => setApiKeyInput(e.target.value)}
+              placeholder={
+                hasKey ? "Enter new key to replace saved key" : `Paste ${providerLabel} key`
+              }
+              autoComplete="off"
+              spellCheck={false}
+              className="font-mono-code min-w-0 flex-1 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2 text-[12px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent-primary)] focus:outline-none"
+            />
+            <button
+              type="submit"
+              disabled={busy !== null}
+              className="shrink-0 rounded-lg bg-[var(--accent-primary)] px-3.5 py-2 text-[12px] font-semibold text-zinc-950 disabled:opacity-50"
+            >
+              {busy === "save" ? "Saving..." : "Save Key"}
+            </button>
+          </div>
+        </form>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            disabled={!hasKey || busy !== null}
+            onClick={() => void handleTestKey()}
+            className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-1.5 text-[12px] text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-40"
+          >
+            {busy === "test" ? "Testing..." : "Test Key"}
+          </button>
+          <button
+            type="button"
+            disabled={!hasKey || busy !== null}
+            onClick={() => void handleRefreshModels()}
+            className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-1.5 text-[12px] text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-40"
+          >
+            {busy === "refresh" ? "Refreshing..." : "Refresh Models"}
+          </button>
+          {hasKey && (
+            <button
+              type="button"
+              disabled={busy !== null}
+              onClick={() => void handleDeleteKey()}
+              className="ml-auto rounded-lg border border-[var(--border-hairline)] px-3 py-1.5 text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[#fda4af] disabled:opacity-40"
+            >
+              Delete Key
+            </button>
+          )}
+        </div>
+
+        {feedback && (
+          <p
+            role="status"
+            className="rounded-lg border px-3 py-2 text-[12px]"
+            style={
+              feedback.tone === "error"
+                ? {
+                    borderColor: "rgba(225, 29, 72, 0.4)",
+                    backgroundColor: "rgba(225, 29, 72, 0.08)",
+                    color: "#fda4af",
+                  }
+                : feedback.tone === "ok"
+                  ? {
+                      borderColor: "rgba(255, 122, 69, 0.35)",
+                      backgroundColor: "rgba(255, 122, 69, 0.08)",
+                      color: "var(--text-primary)",
+                    }
+                  : {
+                      borderColor: "var(--border-hairline)",
+                      backgroundColor: "var(--bg-canvas)",
+                      color: "var(--text-secondary)",
+                    }
+            }
+          >
+            {feedback.message}
+          </p>
+        )}
+
+        {/* Live Model Pickers */}
+        <div className="grid grid-cols-1 gap-3 border-t border-[var(--border-hairline)] pt-4 sm:grid-cols-2">
+          <div className="space-y-1.5">
+            <label
+              htmlFor="planner-model"
+              className="text-[12px] text-[var(--text-secondary)]"
+            >
+              Planner model
+            </label>
+            <select
+              id="planner-model"
+              value={selectedPlanner}
+              onChange={(e) => void handleModelChange("planner", e.target.value)}
+              disabled={liveModels.length === 0}
+              className="font-mono-code w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2.5 py-2 text-[11px] text-[var(--text-primary)] disabled:text-[var(--text-muted)] focus:border-[var(--accent-primary)] focus:outline-none"
+            >
+              {liveModels.length === 0 ? (
+                <option value={selectedPlanner}>
+                  {selectedPlanner || "Refresh models to load list"}
+                </option>
+              ) : (
+                liveModels.map((m) => (
+                  <option key={m.id} value={m.id}>
+                    {m.id}
+                  </option>
+                ))
+              )}
+            </select>
+          </div>
+
+          <div className="space-y-1.5">
+            <label
+              htmlFor="vision-model"
+              className="text-[12px] text-[var(--text-secondary)]"
+            >
+              Vision model
+            </label>
+            <select
+              id="vision-model"
+              value={selectedVision}
+              onChange={(e) => void handleModelChange("vision", e.target.value)}
+              disabled={visionModels.length === 0}
+              className="font-mono-code w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2.5 py-2 text-[11px] text-[var(--text-primary)] disabled:text-[var(--text-muted)] focus:border-[var(--accent-primary)] focus:outline-none"
+            >
+              {visionModels.length === 0 ? (
+                <option value={selectedVision}>
+                  {selectedVision || "No vision models loaded"}
+                </option>
+              ) : (
+                visionModels.map((m) => (
+                  <option key={m.id} value={m.id}>
+                    {m.id}
+                  </option>
+                ))
+              )}
+            </select>
+          </div>
+        </div>
+
+        <p className="border-t border-[var(--border-hairline)] pt-3 text-[12px] text-[var(--text-secondary)]">
+          Screen content outside blocked apps is sent to your chosen provider.
+          <span className="ml-1 text-[var(--text-muted)]">
+            NVIDIA NIM and OpenRouter arrive in Step 10.
+          </span>
+        </p>
+      </section>
+
+      {/* Section 2: Read-Only Safety Summary */}
+      <section className="space-y-2 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-5">
+        <h2 className="text-[14px] font-medium">Locked Safety Guarantees</h2>
+        <ul className="space-y-1.5 text-[12px] text-[var(--text-secondary)]">
+          <li>API keys never leave Rust or get written to JSON, .env, or browser storage.</li>
+          <li>Esc twice cancels immediately; Send, Delete, Pay, and Install always require physical click approval.</li>
+          <li>Password fields, shells, password managers, elevated windows, and 0VR1D3 windows are hard-blocked.</li>
+        </ul>
+      </section>
+    </main>
+  );
+}

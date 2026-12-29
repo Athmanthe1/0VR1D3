@@ -1,0 +1,686 @@
+//! Offline unit tests for `crates/planner` using a local loopback HTTP server.
+
+use crate::connector::{Connector, MultiProviderPlanner};
+use crate::prompt::{
+    format_user_message, gemini_tools_json, max_user_message_chars, openai_tools_json,
+    parse_action, TOOL_NAMES,
+};
+use crate::types::{ApiKey, ConnectorError, Provider, ProviderTarget};
+use exec_core::engine::{Planner, Turn};
+use exec_core::types::{Action, Direction, Element, Mode, Snapshot};
+use serde_json::{json, Value};
+use std::collections::{HashMap, VecDeque};
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+#[derive(Clone, Debug)]
+struct RecordedRequest {
+    method: String,
+    path: String,
+    headers: HashMap<String, String>,
+    body: String,
+}
+
+#[derive(Clone)]
+struct MockResponse {
+    status: u16,
+    reason: &'static str,
+    retry_after: Option<&'static str>,
+    body: String,
+}
+
+impl MockResponse {
+    fn json(status: u16, reason: &'static str, val: Value) -> Self {
+        Self {
+            status,
+            reason,
+            retry_after: None,
+            body: val.to_string(),
+        }
+    }
+    fn json_retry_after(val: Value, secs: &'static str) -> Self {
+        Self {
+            status: 429,
+            reason: "Too Many Requests",
+            retry_after: Some(secs),
+            body: val.to_string(),
+        }
+    }
+}
+
+struct MockServer {
+    base_url: String,
+    requests: Arc<Mutex<Vec<RecordedRequest>>>,
+    queue: Arc<Mutex<VecDeque<MockResponse>>>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl MockServer {
+    fn start(responses: Vec<MockResponse>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let expected = responses.len();
+        let queue = Arc::new(Mutex::new(VecDeque::from(responses)));
+        let requests = Arc::new(Mutex::new(Vec::new()));
+
+        let q = Arc::clone(&queue);
+        let reqs = Arc::clone(&requests);
+        let handle = thread::spawn(move || {
+            for _ in 0..expected {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                if let Some(req) = read_http_request(&mut stream) {
+                    reqs.lock().unwrap().push(req);
+                }
+                let resp = q.lock().unwrap().pop_front().unwrap_or_else(|| {
+                    MockResponse::json(
+                        500,
+                        "Internal Server Error",
+                        json!({"error":{"message":"no queued response"}}),
+                    )
+                });
+                write_http_response(&mut stream, &resp);
+            }
+        });
+
+        Self {
+            base_url: format!("http://{addr}"),
+            requests,
+            queue,
+            handle: Some(handle),
+        }
+    }
+
+    fn take_requests(&self) -> Vec<RecordedRequest> {
+        self.requests.lock().unwrap().clone()
+    }
+}
+
+impl Drop for MockServer {
+    fn drop(&mut self) {
+        if self.queue.lock().unwrap().is_empty() {
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+}
+
+fn read_http_request(stream: &mut TcpStream) -> Option<RecordedRequest> {
+    let mut buf = Vec::new();
+    let mut temp = [0u8; 4096];
+    let header_end;
+    loop {
+        let n = stream.read(&mut temp).ok()?;
+        if n == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&temp[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            header_end = pos;
+            break;
+        }
+    }
+    let header_bytes = &buf[..header_end];
+    let header_text = String::from_utf8_lossy(header_bytes).to_string();
+    let mut lines = header_text.split("\r\n");
+    let request_line = lines.next()?;
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next()?.to_string();
+    let path = parts.next()?.to_string();
+    let mut headers = HashMap::new();
+    let mut content_length = 0usize;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim().to_string();
+            if key == "content-length" {
+                content_length = val.parse().unwrap_or(0);
+            }
+            headers.insert(key, val);
+        }
+    }
+    let body_start = header_end + 4;
+    let mut body_bytes = buf[body_start..].to_vec();
+    while body_bytes.len() < content_length {
+        let n = stream.read(&mut temp).ok()?;
+        if n == 0 {
+            break;
+        }
+        body_bytes.extend_from_slice(&temp[..n]);
+    }
+    body_bytes.truncate(content_length);
+    let body = String::from_utf8_lossy(&body_bytes).to_string();
+    Some(RecordedRequest {
+        method,
+        path,
+        headers,
+        body,
+    })
+}
+
+fn write_http_response(stream: &mut TcpStream, resp: &MockResponse) {
+    let mut head = format!(
+        "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
+        resp.status,
+        resp.reason,
+        resp.body.len()
+    );
+    if let Some(ra) = resp.retry_after {
+        head.push_str(&format!("Retry-After: {ra}\r\n"));
+    }
+    head.push_str("\r\n");
+    let _ = stream.write_all(head.as_bytes());
+    let _ = stream.write_all(resp.body.as_bytes());
+    let _ = stream.flush();
+}
+
+fn rt() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime")
+}
+
+fn connector_for(entries: &[(Provider, String)]) -> Connector {
+    let map: HashMap<Provider, String> = entries.iter().cloned().collect();
+    Connector::with_base_urls(&map).expect("connector")
+}
+
+fn sample_screen() -> Snapshot {
+    Snapshot {
+        app: "notepad.exe".into(),
+        title: "Untitled - Notepad".into(),
+        elevated: false,
+        own_window: false,
+        elements: vec![
+            Element {
+                id: 1,
+                key: "k1".into(),
+                role: "edit".into(),
+                name: "Text editor".into(),
+                value: Some(String::new()),
+                enabled: true,
+                is_password: false,
+                ..Default::default()
+            },
+            Element {
+                id: 2,
+                key: "k2".into(),
+                role: "menuitem".into(),
+                name: "File".into(),
+                value: None,
+                enabled: true,
+                is_password: false,
+                ..Default::default()
+            },
+        ],
+    }
+}
+
+#[test]
+fn gemini_lists_and_filters_usable_models() {
+    let srv = MockServer::start(vec![MockResponse::json(
+        200,
+        "OK",
+        json!({
+            "models": [
+                {
+                    "name": "models/gemini-2.5-flash",
+                    "displayName": "Gemini 2.5 Flash",
+                    "inputTokenLimit": 1048576,
+                    "supportedGenerationMethods": ["generateContent"]
+                },
+                {
+                    "name": "models/text-embedding-004",
+                    "displayName": "Text Embedding",
+                    "supportedGenerationMethods": ["embedContent"]
+                },
+                {
+                    "name": "models/gemini-2.5-flash-preview-tts",
+                    "displayName": "Gemini TTS",
+                    "supportedGenerationMethods": ["generateContent"]
+                },
+                {
+                    "name": "models/imagen-3.0-generate-002",
+                    "displayName": "Imagen",
+                    "supportedGenerationMethods": ["generateContent"]
+                }
+            ]
+        }),
+    )]);
+    let conn = connector_for(&[(Provider::Gemini, srv.base_url.clone())]);
+    let key = ApiKey::new("AIzaTestSecretKey12345");
+    let models = rt()
+        .block_on(conn.list_models(Provider::Gemini, &key))
+        .expect("list models");
+
+    assert_eq!(models.len(), 1);
+    assert_eq!(models[0].id, "gemini-2.5-flash");
+    assert_eq!(models[0].display_name, "Gemini 2.5 Flash");
+    assert!(models[0].supports_vision);
+    assert_eq!(models[0].context_window, Some(1048576));
+
+    let reqs = srv.take_requests();
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0].method, "GET");
+    assert_eq!(
+        reqs[0].headers.get("x-goog-api-key").map(String::as_str),
+        Some("AIzaTestSecretKey12345")
+    );
+    assert!(!reqs[0].path.contains("AIzaTestSecretKey12345"));
+}
+
+#[test]
+fn groq_lists_and_filters_usable_models() {
+    let srv = MockServer::start(vec![MockResponse::json(
+        200,
+        "OK",
+        json!({
+            "data": [
+                { "id": "llama-3.3-70b-versatile", "active": true, "context_window": 131072 },
+                { "id": "meta-llama/llama-4-scout-17b-16e-instruct", "active": true, "context_window": 131072 },
+                { "id": "whisper-large-v3-turbo", "active": true },
+                { "id": "playai-tts", "active": true },
+                { "id": "llama-guard-3-8b", "active": true },
+                { "id": "retired-chat-model", "active": false }
+            ]
+        }),
+    )]);
+    let conn = connector_for(&[(Provider::Groq, srv.base_url.clone())]);
+    let key = ApiKey::new("gsk_test_secret_12345");
+    let models = rt()
+        .block_on(conn.list_models(Provider::Groq, &key))
+        .expect("list groq models");
+
+    let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        vec![
+            "llama-3.3-70b-versatile",
+            "meta-llama/llama-4-scout-17b-16e-instruct"
+        ]
+    );
+    assert!(!models[0].supports_vision);
+    assert!(models[1].supports_vision);
+
+    let reqs = srv.take_requests();
+    assert_eq!(
+        reqs[0].headers.get("authorization").map(String::as_str),
+        Some("Bearer gsk_test_secret_12345")
+    );
+}
+
+#[test]
+fn gemini_parses_tool_call_and_multi_tool_picks_first() {
+    let srv = MockServer::start(vec![MockResponse::json(
+        200,
+        "OK",
+        json!({
+            "candidates": [{
+                "content": {
+                    "parts": [
+                        { "functionCall": { "name": "set_text", "args": { "element": 1, "text": "buy milk" } } },
+                        { "functionCall": { "name": "finish", "args": { "success": true, "summary": "done" } } }
+                    ]
+                }
+            }]
+        }),
+    )]);
+    let conn = connector_for(&[(Provider::Gemini, srv.base_url.clone())]);
+    let target = ProviderTarget::new(
+        Provider::Gemini,
+        "models/gemini-2.5-flash",
+        ApiKey::new("test-key"),
+    );
+    let screen = sample_screen();
+    let outline = vec!["Click text editor".to_string()];
+    let log: Vec<String> = Vec::new();
+    let turn = Turn {
+        goal: "write buy milk",
+        mode: Mode::Drive,
+        outline: &outline,
+        log: &log,
+        screen: &screen,
+        image: None,
+    };
+    let action = rt()
+        .block_on(conn.plan_next_action(&target, &turn))
+        .expect("action");
+    assert_eq!(
+        action,
+        Action::SetText {
+            element: 1,
+            text: "buy milk".into()
+        }
+    );
+
+    let reqs = srv.take_requests();
+    let body: Value = serde_json::from_str(&reqs[0].body).unwrap();
+    assert_eq!(body["toolConfig"]["functionCallingConfig"]["mode"], "ANY");
+    assert_eq!(reqs[0].path, "/models/gemini-2.5-flash:generateContent");
+}
+
+#[test]
+fn groq_parses_tool_call_and_rejects_unknown_or_bad_args() {
+    let srv = MockServer::start(vec![
+        MockResponse::json(
+            200,
+            "OK",
+            json!({
+                "choices": [{
+                    "message": {
+                        "tool_calls": [{
+                            "function": { "name": "scroll", "arguments": "{\"element\":1,\"direction\":\"down\"}" }
+                        }]
+                    }
+                }]
+            }),
+        ),
+        MockResponse::json(
+            200,
+            "OK",
+            json!({
+                "choices": [{
+                    "message": {
+                        "tool_calls": [{
+                            "function": { "name": "run_shell", "arguments": "{\"cmd\":\"whoami\"}" }
+                        }]
+                    }
+                }]
+            }),
+        ),
+    ]);
+    let conn = connector_for(&[(Provider::Groq, srv.base_url.clone())]);
+    let target = ProviderTarget::new(
+        Provider::Groq,
+        "llama-3.3-70b-versatile",
+        ApiKey::new("gsk_abc123"),
+    );
+    let screen = sample_screen();
+    let turn = Turn {
+        goal: "scroll down",
+        mode: Mode::Background,
+        outline: &[],
+        log: &[],
+        screen: &screen,
+        image: None,
+    };
+
+    let action = rt()
+        .block_on(conn.plan_next_action(&target, &turn))
+        .expect("valid scroll");
+    assert_eq!(
+        action,
+        Action::Scroll {
+            element: 1,
+            direction: Direction::Down
+        }
+    );
+
+    let err = rt()
+        .block_on(conn.plan_next_action(&target, &turn))
+        .expect_err("unknown tool must fail");
+    assert_eq!(err, ConnectorError::UnknownTool("run_shell".into()));
+
+    let reqs = srv.take_requests();
+    let body: Value = serde_json::from_str(&reqs[0].body).unwrap();
+    assert_eq!(body["tool_choice"], "required");
+    assert_eq!(body["parallel_tool_calls"], false);
+
+    // Direct strict arg validation check (deny_unknown_fields).
+    let extra = parse_action("click", json!({ "element": 1, "unexpected": true }));
+    assert!(matches!(extra, Err(ConnectorError::InvalidArgs(_))));
+}
+
+#[test]
+fn zero_tool_call_retries_once_then_succeeds_or_errors() {
+    let srv = MockServer::start(vec![
+        // Case 1: first plain text, retry returns tool call
+        MockResponse::json(
+            200,
+            "OK",
+            json!({ "choices": [{ "message": { "content": "I will click File." } }] }),
+        ),
+        MockResponse::json(
+            200,
+            "OK",
+            json!({
+                "choices": [{
+                    "message": {
+                        "tool_calls": [{ "function": { "name": "click", "arguments": "{\"element\":2}" } }]
+                    }
+                }]
+            }),
+        ),
+        // Case 2: both plain text -> NoToolCall
+        MockResponse::json(
+            200,
+            "OK",
+            json!({ "choices": [{ "message": { "content": "No tool 1" } }] }),
+        ),
+        MockResponse::json(
+            200,
+            "OK",
+            json!({ "choices": [{ "message": { "content": "No tool 2" } }] }),
+        ),
+    ]);
+    let conn = connector_for(&[(Provider::Groq, srv.base_url.clone())]);
+    let target = ProviderTarget::new(Provider::Groq, "test-model", ApiKey::new("gsk_abc123"));
+    let screen = sample_screen();
+    let turn = Turn {
+        goal: "open file menu",
+        mode: Mode::Guide,
+        outline: &[],
+        log: &[],
+        screen: &screen,
+        image: None,
+    };
+
+    let act = rt()
+        .block_on(conn.plan_next_action(&target, &turn))
+        .expect("retry succeeds");
+    assert_eq!(
+        act,
+        Action::Click {
+            element: 2,
+            right: false,
+            double: false
+        }
+    );
+
+    let err = rt()
+        .block_on(conn.plan_next_action(&target, &turn))
+        .expect_err("double plain text errors");
+    assert!(matches!(err, ConnectorError::NoToolCall(_)));
+}
+
+#[test]
+fn invalid_api_key_returns_clear_error_and_redacts_secret() {
+    let groq_secret = "gsk_super_secret_should_never_leak";
+    let gem_secret = "AIzaSuperSecretShouldNeverLeak";
+    let srv_groq = MockServer::start(vec![MockResponse::json(
+        401,
+        "Unauthorized",
+        json!({ "error": { "message": format!("Invalid API Key: {groq_secret}") } }),
+    )]);
+    let srv_gem = MockServer::start(vec![MockResponse::json(
+        400,
+        "Bad Request",
+        json!({ "error": { "message": format!("API key not valid: {gem_secret}") } }),
+    )]);
+
+    let conn = connector_for(&[
+        (Provider::Groq, srv_groq.base_url.clone()),
+        (Provider::Gemini, srv_gem.base_url.clone()),
+    ]);
+    let groq_key = ApiKey::new(groq_secret);
+    let gem_key = ApiKey::new(gem_secret);
+
+    assert_eq!(format!("{groq_key:?}"), "ApiKey([REDACTED])");
+
+    let e1 = rt()
+        .block_on(conn.test_key(Provider::Groq, &groq_key))
+        .expect_err("groq 401");
+    assert!(matches!(e1, ConnectorError::InvalidKey(_)));
+    assert!(!e1.to_string().contains(groq_secret));
+
+    let e2 = rt()
+        .block_on(conn.test_key(Provider::Gemini, &gem_key))
+        .expect_err("gemini 400 invalid key");
+    assert!(matches!(e2, ConnectorError::InvalidKey(_)));
+    assert!(!e2.to_string().contains(gem_secret));
+
+    let e3 = rt()
+        .block_on(conn.test_key(Provider::Gemini, &ApiKey::new("   ")))
+        .expect_err("empty key");
+    assert!(matches!(e3, ConnectorError::InvalidKey(_)));
+}
+
+#[test]
+fn rate_limit_429_falls_back_from_gemini_to_groq() {
+    let srv_gem = MockServer::start(vec![
+        MockResponse::json_retry_after(json!({ "error": { "message": "Quota exceeded" } }), "12"),
+        MockResponse::json_retry_after(json!({ "error": { "message": "Quota exceeded" } }), "12"),
+    ]);
+    let srv_groq = MockServer::start(vec![
+        MockResponse::json(
+            200,
+            "OK",
+            json!({ "choices": [{ "message": { "content": "1. Click editor\n2. Type text" } }] }),
+        ),
+        MockResponse::json(
+            200,
+            "OK",
+            json!({
+                "choices": [{
+                    "message": {
+                        "tool_calls": [{ "function": { "name": "click", "arguments": "{\"element\":1}" } }]
+                    }
+                }]
+            }),
+        ),
+    ]);
+    let conn = connector_for(&[
+        (Provider::Gemini, srv_gem.base_url.clone()),
+        (Provider::Groq, srv_groq.base_url.clone()),
+    ]);
+    let primary = ProviderTarget::new(Provider::Gemini, "gemini-test", ApiKey::new("gem-key"));
+    let backup = ProviderTarget::new(Provider::Groq, "groq-test", ApiKey::new("groq-key"));
+    let mut planner = MultiProviderPlanner::new(conn, primary, Some(backup)).expect("planner");
+
+    let screen = sample_screen();
+    let outline = planner.outline("type hello", &screen);
+    assert_eq!(outline, vec!["Click editor", "Type text"]);
+
+    let turn = Turn {
+        goal: "type hello",
+        mode: Mode::Drive,
+        outline: &outline,
+        log: &[],
+        screen: &screen,
+        image: None,
+    };
+    let action = planner.next_action(&turn).expect("fallback succeeded");
+    assert_eq!(
+        action,
+        Action::Click {
+            element: 1,
+            right: false,
+            double: false
+        }
+    );
+}
+
+#[test]
+fn token_budget_cap_trims_logs_values_and_elements() {
+    let mut elements = Vec::new();
+    for i in 1..=120u32 {
+        elements.push(Element {
+            id: i,
+            key: format!("k{i}"),
+            role: "edit".into(),
+            name: format!("Field {i} {}", "Name".repeat(25)),
+            value: Some("V".repeat(300)),
+            enabled: true,
+            is_password: false,
+            ..Default::default()
+        });
+    }
+    let screen = Snapshot {
+        app: "bigapp.exe".into(),
+        title: "Large Window".into(),
+        elements,
+        ..Default::default()
+    };
+    let log: Vec<String> = (1..=30)
+        .map(|i| format!("LOG_ENTRY_{i}: {}", "x".repeat(300)))
+        .collect();
+    let outline = vec!["Inspect the form".into(), "Fill the target field".into()];
+    let turn = Turn {
+        goal: "submit the budget test",
+        mode: Mode::Drive,
+        outline: &outline,
+        log: &log,
+        screen: &screen,
+        image: Some(&[1, 2, 3]),
+    };
+
+    let max_chars = max_user_message_chars(true);
+    let msg = format_user_message(&turn, max_chars);
+    assert!(msg.chars().count() <= max_chars);
+    assert!(msg.contains("GOAL: submit the budget test"));
+    assert!(msg.contains("MODE: Drive"));
+    assert!(!msg.contains("LOG_ENTRY_1:"));
+}
+
+#[test]
+fn chat_once_works_for_gemini_and_groq() {
+    let srv_gem = MockServer::start(vec![MockResponse::json(
+        200,
+        "OK",
+        json!({ "candidates": [{ "content": { "parts": [{ "text": "hello from gemini" }] } }] }),
+    )]);
+    let srv_groq = MockServer::start(vec![MockResponse::json(
+        200,
+        "OK",
+        json!({ "choices": [{ "message": { "content": "hello from groq" } }] }),
+    )]);
+    let conn = connector_for(&[
+        (Provider::Gemini, srv_gem.base_url.clone()),
+        (Provider::Groq, srv_groq.base_url.clone()),
+    ]);
+
+    let r1 = rt()
+        .block_on(conn.chat_once(Provider::Gemini, "gem-model", &ApiKey::new("k1"), "hi"))
+        .expect("gemini chat");
+    let r2 = rt()
+        .block_on(conn.chat_once(Provider::Groq, "groq-model", &ApiKey::new("k2"), "hi"))
+        .expect("groq chat");
+    assert_eq!(r1, "hello from gemini");
+    assert_eq!(r2, "hello from groq");
+}
+
+#[test]
+fn all_14_tools_have_schemas_and_parse() {
+    assert_eq!(TOOL_NAMES.len(), 14);
+    assert_eq!(openai_tools_json().as_array().unwrap().len(), 14);
+    assert_eq!(
+        gemini_tools_json()[0]["functionDeclarations"]
+            .as_array()
+            .unwrap()
+            .len(),
+        14
+    );
+    assert_eq!(
+        parse_action("list_windows", json!({})).unwrap(),
+        Action::ListWindows
+    );
+    assert_eq!(
+        parse_action("screenshot", json!(null)).unwrap(),
+        Action::Screenshot
+    );
+}

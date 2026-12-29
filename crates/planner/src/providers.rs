@@ -1,0 +1,664 @@
+//! Wire-format backends for Gemini REST v1beta and OpenAI-compatible APIs (Groq, NIM, OpenRouter).
+
+use crate::prompt::{gemini_tools_json, openai_tools_json};
+use crate::types::{scrub_secret, ApiKey, ConnectorError, ModelInfo, Provider, ToolCall};
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine;
+use reqwest::{Client, StatusCode};
+use serde_json::{json, Value};
+use std::future::Future;
+use std::pin::Pin;
+
+pub(crate) type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Response from a single-tool-call turn.
+pub(crate) struct ToolTurnResponse {
+    pub tool_calls: Vec<ToolCall>,
+    pub raw_text: Option<String>,
+}
+
+/// Request parameters for a single-tool-call turn.
+pub(crate) struct ToolRequest<'a> {
+    pub system: &'a str,
+    pub user_text: &'a str,
+    pub image_png: Option<&'a [u8]>,
+    pub reminder: Option<&'a str>,
+}
+
+/// Wire-format abstraction cleanly separating Gemini REST from OpenAI-compatible endpoints.
+pub(crate) trait ProviderBackend: Send + Sync {
+    fn list_models<'a>(
+        &'a self,
+        client: &'a Client,
+        api_key: &'a ApiKey,
+    ) -> BoxFuture<'a, Result<Vec<ModelInfo>, ConnectorError>>;
+
+    fn chat_once<'a>(
+        &'a self,
+        client: &'a Client,
+        model: &'a str,
+        api_key: &'a ApiKey,
+        system: Option<&'a str>,
+        prompt: &'a str,
+    ) -> BoxFuture<'a, Result<String, ConnectorError>>;
+
+    fn request_tool_call<'a>(
+        &'a self,
+        client: &'a Client,
+        model: &'a str,
+        api_key: &'a ApiKey,
+        req: ToolRequest<'a>,
+    ) -> BoxFuture<'a, Result<ToolTurnResponse, ConnectorError>>;
+}
+
+fn ensure_non_empty_key(api_key: &ApiKey) -> Result<(), ConnectorError> {
+    if api_key.is_empty() {
+        return Err(ConnectorError::InvalidKey("API key is empty".into()));
+    }
+    Ok(())
+}
+
+fn parse_retry_after(header: Option<&str>) -> Option<u64> {
+    header.and_then(|v| v.trim().parse::<u64>().ok())
+}
+
+fn extract_error_message(body: &str) -> String {
+    if let Ok(val) = serde_json::from_str::<Value>(body) {
+        if let Some(msg) = val
+            .get("error")
+            .and_then(|e| e.get("message"))
+            .and_then(Value::as_str)
+        {
+            return msg.to_string();
+        }
+        if let Some(msg) = val.get("message").and_then(Value::as_str) {
+            return msg.to_string();
+        }
+    }
+    let trimmed = body.trim();
+    if trimmed.chars().count() > 240 {
+        let mut s: String = trimmed.chars().take(237).collect();
+        s.push_str("...");
+        s
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn map_http_error(
+    provider: Provider,
+    status: StatusCode,
+    retry_after: Option<&str>,
+    body: &str,
+    api_key: &ApiKey,
+) -> ConnectorError {
+    let raw_msg = extract_error_message(body);
+    let message = scrub_secret(&raw_msg, api_key);
+    let lower = message.to_lowercase();
+
+    if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+        return ConnectorError::InvalidKey(format!(
+            "{provider} rejected the API key (HTTP {}): {message}",
+            status.as_u16()
+        ));
+    }
+    if status == StatusCode::BAD_REQUEST
+        && provider == Provider::Gemini
+        && (lower.contains("api key")
+            || lower.contains("api_key_invalid")
+            || body.contains("API_KEY_INVALID"))
+    {
+        return ConnectorError::InvalidKey(format!("{provider} rejected the API key: {message}"));
+    }
+    if status == StatusCode::TOO_MANY_REQUESTS {
+        return ConnectorError::RateLimited {
+            provider,
+            retry_after_secs: parse_retry_after(retry_after),
+            message,
+        };
+    }
+    ConnectorError::BadResponse(format!("{provider} HTTP {}: {message}", status.as_u16()))
+}
+
+fn map_reqwest_error(err: reqwest::Error, api_key: &ApiKey) -> ConnectorError {
+    ConnectorError::Network(scrub_secret(&err.to_string(), api_key))
+}
+
+fn normalize_gemini_model_id(raw: &str) -> String {
+    raw.strip_prefix("models/").unwrap_or(raw).to_string()
+}
+
+fn is_usable_gemini_model(id: &str, methods: &[String]) -> bool {
+    if !methods.iter().any(|m| m == "generateContent") {
+        return false;
+    }
+    let lower = id.to_lowercase();
+    const EXCLUDE: &[&str] = &[
+        "embedding",
+        "embed-",
+        "aqa",
+        "imagen",
+        "veo",
+        "lyria",
+        "-tts",
+        "tts-",
+        "-audio",
+        "robotics",
+        "computer-use",
+    ];
+    !EXCLUDE.iter().any(|pat| lower.contains(pat))
+}
+
+fn gemini_supports_vision(id: &str) -> bool {
+    let lower = id.to_lowercase();
+    lower.starts_with("gemini-") && !lower.contains("text-only")
+}
+
+fn is_usable_groq_model(id: &str, active: Option<bool>) -> bool {
+    if active == Some(false) {
+        return false;
+    }
+    let lower = id.to_lowercase();
+    const EXCLUDE: &[&str] = &[
+        "whisper",
+        "tts",
+        "guard",
+        "orpheus",
+        "embed",
+        "moderation",
+        "playai",
+    ];
+    !EXCLUDE.iter().any(|pat| lower.contains(pat))
+}
+
+fn openai_supports_vision(id: &str) -> bool {
+    let lower = id.to_lowercase();
+    lower.contains("vision")
+        || lower.contains("llama-4")
+        || lower.contains("scout")
+        || lower.contains("maverick")
+        || lower.contains("pixtral")
+        || lower.contains("gpt-4o")
+}
+
+/// Gemini REST v1beta backend (`generativelanguage.googleapis.com/v1beta`).
+pub(crate) struct GeminiBackend {
+    base_url: String,
+}
+
+impl GeminiBackend {
+    pub fn new(base_url: impl Into<String>) -> Self {
+        Self {
+            base_url: base_url.into().trim_end_matches('/').to_string(),
+        }
+    }
+}
+
+impl ProviderBackend for GeminiBackend {
+    fn list_models<'a>(
+        &'a self,
+        client: &'a Client,
+        api_key: &'a ApiKey,
+    ) -> BoxFuture<'a, Result<Vec<ModelInfo>, ConnectorError>> {
+        Box::pin(async move {
+            ensure_non_empty_key(api_key)?;
+            let url = format!("{}/models?pageSize=200", self.base_url);
+            let resp = client
+                .get(&url)
+                .header("x-goog-api-key", api_key.expose())
+                .send()
+                .await
+                .map_err(|e| map_reqwest_error(e, api_key))?;
+            let status = resp.status();
+            let retry_after = resp
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            let body = resp
+                .text()
+                .await
+                .map_err(|e| map_reqwest_error(e, api_key))?;
+            if !status.is_success() {
+                return Err(map_http_error(
+                    Provider::Gemini,
+                    status,
+                    retry_after.as_deref(),
+                    &body,
+                    api_key,
+                ));
+            }
+            let val: Value = serde_json::from_str(&body)
+                .map_err(|e| ConnectorError::BadResponse(format!("invalid Gemini JSON: {e}")))?;
+            let Some(models_arr) = val.get("models").and_then(Value::as_array) else {
+                return Err(ConnectorError::BadResponse(
+                    "Gemini /models response missing 'models' array".into(),
+                ));
+            };
+            let mut models = Vec::new();
+            for entry in models_arr {
+                let Some(raw_name) = entry.get("name").and_then(Value::as_str) else {
+                    continue;
+                };
+                let methods: Vec<String> = entry
+                    .get("supportedGenerationMethods")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let id = normalize_gemini_model_id(raw_name);
+                if !is_usable_gemini_model(&id, &methods) {
+                    continue;
+                }
+                let display_name = entry
+                    .get("displayName")
+                    .and_then(Value::as_str)
+                    .unwrap_or(&id)
+                    .to_string();
+                let context_window = entry.get("inputTokenLimit").and_then(Value::as_u64);
+                models.push(ModelInfo {
+                    supports_vision: gemini_supports_vision(&id),
+                    id,
+                    display_name,
+                    context_window,
+                });
+            }
+            models.sort_by(|a, b| a.id.cmp(&b.id));
+            Ok(models)
+        })
+    }
+
+    fn chat_once<'a>(
+        &'a self,
+        client: &'a Client,
+        model: &'a str,
+        api_key: &'a ApiKey,
+        system: Option<&'a str>,
+        prompt: &'a str,
+    ) -> BoxFuture<'a, Result<String, ConnectorError>> {
+        Box::pin(async move {
+            ensure_non_empty_key(api_key)?;
+            let model_id = normalize_gemini_model_id(model);
+            let url = format!("{}/models/{model_id}:generateContent", self.base_url);
+            let mut payload = json!({
+                "contents": [{
+                    "role": "user",
+                    "parts": [{ "text": prompt }]
+                }]
+            });
+            if let Some(sys) = system {
+                payload["systemInstruction"] = json!({
+                    "parts": [{ "text": sys }]
+                });
+            }
+            let val = post_gemini(client, &url, api_key, &payload).await?;
+            let text = extract_gemini_text(&val).ok_or_else(|| {
+                ConnectorError::BadResponse("Gemini response contained no text output".into())
+            })?;
+            Ok(text)
+        })
+    }
+
+    fn request_tool_call<'a>(
+        &'a self,
+        client: &'a Client,
+        model: &'a str,
+        api_key: &'a ApiKey,
+        req: ToolRequest<'a>,
+    ) -> BoxFuture<'a, Result<ToolTurnResponse, ConnectorError>> {
+        Box::pin(async move {
+            ensure_non_empty_key(api_key)?;
+            let model_id = normalize_gemini_model_id(model);
+            let url = format!("{}/models/{model_id}:generateContent", self.base_url);
+            let mut parts = vec![json!({ "text": req.user_text })];
+            if let Some(png) = req.image_png {
+                parts.push(json!({
+                    "inlineData": {
+                        "mimeType": "image/png",
+                        "data": BASE64.encode(png)
+                    }
+                }));
+            }
+            if let Some(note) = req.reminder {
+                parts.push(json!({ "text": note }));
+            }
+            let payload = json!({
+                "systemInstruction": {
+                    "parts": [{ "text": req.system }]
+                },
+                "contents": [{
+                    "role": "user",
+                    "parts": parts
+                }],
+                "tools": gemini_tools_json(),
+                "toolConfig": {
+                    "functionCallingConfig": {
+                        "mode": "ANY"
+                    }
+                }
+            });
+            let val = post_gemini(client, &url, api_key, &payload).await?;
+            let mut tool_calls = Vec::new();
+            if let Some(resp_parts) = val
+                .get("candidates")
+                .and_then(Value::as_array)
+                .and_then(|c| c.first())
+                .and_then(|c| c.get("content"))
+                .and_then(|c| c.get("parts"))
+                .and_then(Value::as_array)
+            {
+                for part in resp_parts {
+                    if let Some(fc) = part.get("functionCall") {
+                        if let Some(name) = fc.get("name").and_then(Value::as_str) {
+                            let args = fc.get("args").cloned().unwrap_or_else(|| json!({}));
+                            tool_calls.push(ToolCall {
+                                name: name.to_string(),
+                                args,
+                            });
+                        }
+                    }
+                }
+            }
+            Ok(ToolTurnResponse {
+                tool_calls,
+                raw_text: extract_gemini_text(&val),
+            })
+        })
+    }
+}
+
+async fn post_gemini(
+    client: &Client,
+    url: &str,
+    api_key: &ApiKey,
+    payload: &Value,
+) -> Result<Value, ConnectorError> {
+    let resp = client
+        .post(url)
+        .header("x-goog-api-key", api_key.expose())
+        .json(payload)
+        .send()
+        .await
+        .map_err(|e| map_reqwest_error(e, api_key))?;
+    let status = resp.status();
+    let retry_after = resp
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let body = resp
+        .text()
+        .await
+        .map_err(|e| map_reqwest_error(e, api_key))?;
+    if !status.is_success() {
+        return Err(map_http_error(
+            Provider::Gemini,
+            status,
+            retry_after.as_deref(),
+            &body,
+            api_key,
+        ));
+    }
+    serde_json::from_str(&body)
+        .map_err(|e| ConnectorError::BadResponse(format!("invalid Gemini JSON: {e}")))
+}
+
+fn extract_gemini_text(val: &Value) -> Option<String> {
+    let parts = val
+        .get("candidates")
+        .and_then(Value::as_array)?
+        .first()?
+        .get("content")?
+        .get("parts")?
+        .as_array()?;
+    let joined: Vec<&str> = parts
+        .iter()
+        .filter_map(|p| p.get("text").and_then(Value::as_str))
+        .collect();
+    if joined.is_empty() {
+        None
+    } else {
+        Some(joined.join(""))
+    }
+}
+
+/// OpenAI-compatible backend used by Groq (and reusable for NVIDIA NIM & OpenRouter in Step 10).
+pub(crate) struct OpenAiCompatBackend {
+    provider: Provider,
+    base_url: String,
+}
+
+impl OpenAiCompatBackend {
+    pub fn new(provider: Provider, base_url: impl Into<String>) -> Self {
+        Self {
+            provider,
+            base_url: base_url.into().trim_end_matches('/').to_string(),
+        }
+    }
+}
+
+impl ProviderBackend for OpenAiCompatBackend {
+    fn list_models<'a>(
+        &'a self,
+        client: &'a Client,
+        api_key: &'a ApiKey,
+    ) -> BoxFuture<'a, Result<Vec<ModelInfo>, ConnectorError>> {
+        Box::pin(async move {
+            ensure_non_empty_key(api_key)?;
+            let url = format!("{}/models", self.base_url);
+            let resp = client
+                .get(&url)
+                .bearer_auth(api_key.expose())
+                .send()
+                .await
+                .map_err(|e| map_reqwest_error(e, api_key))?;
+            let status = resp.status();
+            let retry_after = resp
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            let body = resp
+                .text()
+                .await
+                .map_err(|e| map_reqwest_error(e, api_key))?;
+            if !status.is_success() {
+                return Err(map_http_error(
+                    self.provider,
+                    status,
+                    retry_after.as_deref(),
+                    &body,
+                    api_key,
+                ));
+            }
+            let val: Value = serde_json::from_str(&body).map_err(|e| {
+                ConnectorError::BadResponse(format!("invalid {} JSON: {e}", self.provider))
+            })?;
+            let Some(data_arr) = val.get("data").and_then(Value::as_array) else {
+                return Err(ConnectorError::BadResponse(format!(
+                    "{} /models response missing 'data' array",
+                    self.provider
+                )));
+            };
+            let mut models = Vec::new();
+            for entry in data_arr {
+                let Some(id) = entry.get("id").and_then(Value::as_str) else {
+                    continue;
+                };
+                let active = entry.get("active").and_then(Value::as_bool);
+                if !is_usable_groq_model(id, active) {
+                    continue;
+                }
+                let context_window = entry.get("context_window").and_then(Value::as_u64);
+                models.push(ModelInfo {
+                    id: id.to_string(),
+                    display_name: id.to_string(),
+                    supports_vision: openai_supports_vision(id),
+                    context_window,
+                });
+            }
+            models.sort_by(|a, b| a.id.cmp(&b.id));
+            Ok(models)
+        })
+    }
+
+    fn chat_once<'a>(
+        &'a self,
+        client: &'a Client,
+        model: &'a str,
+        api_key: &'a ApiKey,
+        system: Option<&'a str>,
+        prompt: &'a str,
+    ) -> BoxFuture<'a, Result<String, ConnectorError>> {
+        Box::pin(async move {
+            ensure_non_empty_key(api_key)?;
+            let url = format!("{}/chat/completions", self.base_url);
+            let mut messages = Vec::new();
+            if let Some(sys) = system {
+                messages.push(json!({ "role": "system", "content": sys }));
+            }
+            messages.push(json!({ "role": "user", "content": prompt }));
+            let payload = json!({
+                "model": model,
+                "messages": messages
+            });
+            let val = post_openai(client, self.provider, &url, api_key, &payload).await?;
+            let text = val
+                .get("choices")
+                .and_then(Value::as_array)
+                .and_then(|c| c.first())
+                .and_then(|c| c.get("message"))
+                .and_then(|m| m.get("content"))
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    ConnectorError::BadResponse(format!(
+                        "{} response contained no text output",
+                        self.provider
+                    ))
+                })?;
+            Ok(text.to_string())
+        })
+    }
+
+    fn request_tool_call<'a>(
+        &'a self,
+        client: &'a Client,
+        model: &'a str,
+        api_key: &'a ApiKey,
+        req: ToolRequest<'a>,
+    ) -> BoxFuture<'a, Result<ToolTurnResponse, ConnectorError>> {
+        Box::pin(async move {
+            ensure_non_empty_key(api_key)?;
+            let url = format!("{}/chat/completions", self.base_url);
+            let user_content = if let Some(png) = req.image_png {
+                let data_url = format!("data:image/png;base64,{}", BASE64.encode(png));
+                json!([
+                    { "type": "text", "text": req.user_text },
+                    { "type": "image_url", "image_url": { "url": data_url } }
+                ])
+            } else {
+                Value::String(req.user_text.to_string())
+            };
+            let mut messages = vec![
+                json!({ "role": "system", "content": req.system }),
+                json!({ "role": "user", "content": user_content }),
+            ];
+            if let Some(note) = req.reminder {
+                messages.push(json!({ "role": "user", "content": note }));
+            }
+            let payload = json!({
+                "model": model,
+                "messages": messages,
+                "tools": openai_tools_json(),
+                "tool_choice": "required",
+                "parallel_tool_calls": false
+            });
+            let val = post_openai(client, self.provider, &url, api_key, &payload).await?;
+            let message = val
+                .get("choices")
+                .and_then(Value::as_array)
+                .and_then(|c| c.first())
+                .and_then(|c| c.get("message"));
+            let raw_text = message
+                .and_then(|m| m.get("content"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let mut tool_calls = Vec::new();
+            if let Some(calls) = message
+                .and_then(|m| m.get("tool_calls"))
+                .and_then(Value::as_array)
+            {
+                for call in calls {
+                    let Some(func) = call.get("function") else {
+                        continue;
+                    };
+                    let Some(name) = func.get("name").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let args_val = match func.get("arguments") {
+                        Some(Value::String(s)) if s.trim().is_empty() => json!({}),
+                        Some(Value::String(s)) => {
+                            serde_json::from_str::<Value>(s).map_err(|e| {
+                                ConnectorError::InvalidArgs(format!(
+                                    "malformed JSON arguments for '{name}': {e}"
+                                ))
+                            })?
+                        }
+                        Some(Value::Object(map)) => Value::Object(map.clone()),
+                        Some(Value::Null) | None => json!({}),
+                        Some(other) => other.clone(),
+                    };
+                    tool_calls.push(ToolCall {
+                        name: name.to_string(),
+                        args: args_val,
+                    });
+                }
+            }
+            Ok(ToolTurnResponse {
+                tool_calls,
+                raw_text,
+            })
+        })
+    }
+}
+
+async fn post_openai(
+    client: &Client,
+    provider: Provider,
+    url: &str,
+    api_key: &ApiKey,
+    payload: &Value,
+) -> Result<Value, ConnectorError> {
+    let resp = client
+        .post(url)
+        .bearer_auth(api_key.expose())
+        .json(payload)
+        .send()
+        .await
+        .map_err(|e| map_reqwest_error(e, api_key))?;
+    let status = resp.status();
+    let retry_after = resp
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let body = resp
+        .text()
+        .await
+        .map_err(|e| map_reqwest_error(e, api_key))?;
+    if !status.is_success() {
+        return Err(map_http_error(
+            provider,
+            status,
+            retry_after.as_deref(),
+            &body,
+            api_key,
+        ));
+    }
+    serde_json::from_str(&body)
+        .map_err(|e| ConnectorError::BadResponse(format!("invalid {provider} JSON: {e}")))
+}

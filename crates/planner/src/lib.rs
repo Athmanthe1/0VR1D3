@@ -1,3 +1,12 @@
-//! Action planner for 0VR1D3.
-//!
-//! Will implement the `Planner` trait against LLM providers in a later milestone.
+//! Live model discovery and single-tool-call planner connector for 0VR1D3.
+
+pub mod connector;
+pub mod prompt;
+pub mod providers;
+pub mod types;
+
+#[cfg(test)]
+mod tests;
+
+pub use connector::{Connector, MultiProviderPlanner};
+pub use types::{ApiKey, ConnectorError, ModelInfo, Provider, ProviderTarget};

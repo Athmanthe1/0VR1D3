@@ -1,0 +1,92 @@
+import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+
+/** Exact mirror of `exec_core::types::Mode`. */
+export type Mode = "DryRun" | "Guide" | "Background" | "Drive";
+
+/** Exact mirror of `planner::Provider`. */
+export type Provider = "gemini" | "groq";
+
+/** Exact mirror of `planner::ModelInfo`. */
+export interface ModelInfo {
+  id: string;
+  display_name: string;
+  supports_vision: boolean;
+  context_window: number | null;
+}
+
+/** Non-secret session state synchronized from Rust. */
+export interface AppConfigSnapshot {
+  mode: Mode;
+  active_provider: Provider;
+  planner_models: Partial<Record<Provider, string>>;
+  vision_models: Partial<Record<Provider, string>>;
+  key_status: Partial<Record<Provider, boolean>>;
+  secret_backend: string;
+}
+
+export const MODE_OPTIONS: ReadonlyArray<{
+  value: Mode;
+  shortLabel: string;
+  eyebrow: string;
+}> = [
+  { value: "DryRun", shortLabel: "Dry", eyebrow: "DRY RUN" },
+  { value: "Guide", shortLabel: "Guide", eyebrow: "GUIDE" },
+  { value: "Background", shortLabel: "Bg", eyebrow: "BG" },
+  { value: "Drive", shortLabel: "Drive", eyebrow: "DRIVE" },
+];
+
+export const PROVIDER_OPTIONS: ReadonlyArray<{
+  value: Provider;
+  label: string;
+}> = [
+  { value: "gemini", label: "Gemini" },
+  { value: "groq", label: "Groq" },
+];
+
+export function formatError(err: unknown): string {
+  if (typeof err === "string") return err;
+  if (err instanceof Error) return err.message;
+  return String(err);
+}
+
+export const ipc = {
+  getAppState: () => invoke<AppConfigSnapshot>("get_app_state"),
+  setActiveMode: (mode: Mode) => invoke<void>("set_active_mode", { mode }),
+  setActiveProvider: (provider: Provider) =>
+    invoke<void>("set_active_provider", { provider }),
+  setActiveModels: (
+    provider: Provider,
+    plannerModel: string | null,
+    visionModel: string | null,
+  ) =>
+    invoke<void>("set_active_models", {
+      provider,
+      plannerModel,
+      visionModel,
+    }),
+
+  saveApiKey: (provider: Provider, key: string) =>
+    invoke<void>("save_api_key", { provider, key }),
+  hasApiKey: (provider: Provider) =>
+    invoke<boolean>("has_api_key", { provider }),
+  deleteApiKey: (provider: Provider) =>
+    invoke<void>("delete_api_key", { provider }),
+  testProviderKey: (provider: Provider) =>
+    invoke<number>("test_provider_key", { provider }),
+  listProviderModels: (provider: Provider) =>
+    invoke<ModelInfo[]>("list_provider_models", { provider }),
+  sendTypedChat: (provider: Provider, model: string, prompt: string) =>
+    invoke<string>("send_typed_chat", { provider, model, prompt }),
+
+  openCommandBar: () => invoke<void>("open_command_bar"),
+  toggleCommandBar: () => invoke<void>("toggle_command_bar"),
+  closeCommandBar: () => invoke<void>("close_command_bar"),
+  resizeCommandBar: (height: number) =>
+    invoke<void>("resize_command_bar", { height }),
+  openSettings: () => invoke<void>("open_settings"),
+  closeSettings: () => invoke<void>("close_settings"),
+
+  onStateChange: (cb: (snap: AppConfigSnapshot) => void): Promise<UnlistenFn> =>
+    listen<AppConfigSnapshot>("ovr1d3://state", (event) => cb(event.payload)),
+};

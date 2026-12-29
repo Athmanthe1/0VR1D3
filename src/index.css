@@ -1,8 +1,28 @@
 @import "tailwindcss";
 
+:root {
+  --bg-canvas: #0f0f11;
+  --bg-surface: #161619;
+  --bg-hover: #1f1f23;
+  --border-hairline: rgba(255, 255, 255, 0.08);
+  --border-strong: rgba(255, 255, 255, 0.12);
+  --text-primary: #f4f4f5;
+  --text-secondary: #a1a1aa;
+  --text-muted: #52525b;
+  --accent-primary: #ff7a45;
+  --danger-matte: #e11d48;
+  --font-ui: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
 @theme {
-  --color-graphite: #0f0f11;
+  --color-canvas: #0f0f11;
+  --color-surface: #161619;
+  --color-hover: #1f1f23;
   --color-accent: #ff7a45;
+  --color-danger: #e11d48;
+  --font-sans: var(--font-ui);
+  --font-mono: var(--font-mono);
 }
 
 html,
@@ -14,4 +34,47 @@ body,
   height: 100%;
   overflow: hidden;
   background: transparent;
+  color: var(--text-primary);
+  font-family: var(--font-ui);
+  -webkit-font-smoothing: antialiased;
+}
+
+body.settings-surface {
+  overflow: auto;
+  background: var(--bg-canvas);
+}
+
+.font-mono-code {
+  font-family: var(--font-mono);
+}
+
+@keyframes orb-breathe {
+  0%,
+  100% {
+    transform: scale(0.98);
+  }
+  50% {
+    transform: scale(1.02);
+  }
+}
+
+@keyframes orb-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.orb-breathe {
+  animation: orb-breathe 4s ease-in-out infinite;
+}
+
+.orb-spin {
+  animation: orb-spin 1.8s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .orb-breathe,
+  .orb-spin {
+    animation: none;
+  }
 }

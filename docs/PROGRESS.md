@@ -83,4 +83,51 @@
 - Same Step 1 notes still apply (`cargo-xwin` not yet installed, `rtk` plugin rule layout, future `OrbWindow` / `VoiceOrbState` alignment, and Windows runtime checks deferred to Windows CI / hardware).
 
 ### Next Milestone
-- **Step 3:** `crates/planner` connector + typed Command Bar (awaiting user review and go-ahead).
+- **Step 3:** `crates/planner` connector + typed Command Bar (completed below).
+
+---
+
+## Step 3 — Model Connector, Secret Store & Typed Command Bar
+**Status:** PASS on Linux host (offline unit tests + frontend build green; Windows Credential Manager verified against `windows 0.101.0` crate source, runtime/CI verification pending push).
+
+### Completed
+- **Phase 1 (Spec):**
+  - Added [docs/specs/connector.md](docs/specs/connector.md) covering Gemini REST v1beta + OpenAI-compatible (Groq) wire formats, pure-`rustls` HTTP stack, zero hard-coded model IDs, `Planner` prompts/14 tools/token budget/rate-limit fallback, `SecretStore`, Tauri IPC, and test plan.
+- **Phase 2 (`crates/planner` + `crates/windows-backend`):**
+  - `crates/planner`:
+    - `types.rs`: `Provider` (`Gemini`, `Groq`), zeroizing `ApiKey` (redacted `Debug`), `ModelInfo`, `ProviderTarget`, `ConnectorError`, `scrub_secret`.
+    - `prompt.rs`: Verbatim `SYSTEM_PROMPT` & `OUTLINE_PROMPT` from `docs/specs/execution.md` §6, all 14 tool schemas (OpenAI & Gemini uppercase-schema formats), strict `parse_action` into `exec_core::types::Action`, and `format_user_message` enforcing the ~6,000-token cap (trimming oldest log lines, long element values/names, trailing elements, and plan lines as last resort).
+    - `providers.rs`: `GeminiBackend` (`x-goog-api-key` header, `functionCallingConfig.mode = "ANY"`, `inlineData` PNG, live `/models` filtering) and reusable `OpenAiCompatBackend` (`Authorization: Bearer`, `tool_choice: "required"`, `parallel_tool_calls: false`, multimodal `image_url`, live `/models` filtering) ready for NIM & OpenRouter in Step 10.
+    - `connector.rs`: `reqwest` `0.13.6` with `rustls-no-provider` + `rustls` `0.23.49` (`ring`, avoiding `cmake`/`nasm` requirements of `aws-lc-rs`), `list_models`, `test_key`, `chat_once`, `plan_outline`, `plan_next_action` (single retry on 0 tool calls, first-pick on multiple), and `MultiProviderPlanner` implementing `exec_core::engine::Planner` with `RateLimited` fallback to backup provider.
+    - `examples/smoke.rs`: manual CLI live smoke test reading `GEMINI_API_KEY` / `GROQ_API_KEY` from env vars (never hardcoded).
+  - `crates/windows-backend/src/secret_store.rs`:
+    - `SecretStore` trait (`0VR1D3/<provider>` targets).
+    - `#[cfg(windows)]`: `WindowsCredentialStore` using `windows 0.101.0` (`CredWriteW`, `CredReadW`, `CredDeleteW`, `CredFree`, `CRED_TYPE_GENERIC`, `CRED_PERSIST_LOCAL_MACHINE`, `CRED_MAX_CREDENTIAL_BLOB_SIZE` check, RAII `CredGuard`, `Zeroizing` buffers). Signatures verified directly against `windows-0.101.0` crate source.
+    - `#[cfg(not(windows))]`: session-only `MemorySecretStore` (never writes to disk, `.env`, JSON, or `localStorage`).
+- **Phase 3 (`src-tauri` + `src/`):**
+  - Enabled `tray-icon` on `tauri` with menu (`Command Bar`, `Settings...`, `Quit 0VR1D3`).
+  - Kept `OrbWindow` (`180×140` matching `interface.md`) as the only always-alive window; lazily creates/destroys `CommandBarWindow` (frameless matte `#0F0F11`, `580px` wide, dynamic height resize for response/status drawer, 4-mode selector `Dry | Guide | Bg | Drive` mapped verbatim to `exec_core::types::Mode`, `Esc ×2` badge) and `SettingsWindow` (single-screen matte provider/key setup, masked input cleared immediately on save, `Test Key`, `Refresh Models`, live Planner/Vision dropdowns, privacy notice from `interface.md`, read-only safety summary).
+  - Added Tauri commands: `get_app_state`, `set_active_mode`, `set_active_provider`, `set_active_models`, `save_api_key`, `has_api_key`, `delete_api_key`, `test_provider_key`, `list_provider_models`, `send_typed_chat`, `open_command_bar`, `toggle_command_bar`, `close_command_bar`, `resize_command_bar`, `open_settings`, `close_settings`. Raw API keys are never returned to the frontend.
+- **Phase 4 (Offline Tests):**
+  - 10 offline unit tests in `crates/planner/src/tests.rs` using a local `std::net::TcpListener` HTTP/1.1 test server (Gemini & Groq model filtering, multi-tool first-pick, unknown/extra-arg rejection, zero-tool retry-once, `InvalidKey` & secret redaction, `429` Gemini→Groq fallback, token-budget trimming, `chat_once`, all 14 tool schemas).
+  - 2 unit tests in `crates/windows-backend/src/secret_store.rs`.
+
+### Verification Summary (Linux Host — Fedora 45)
+- `cargo fmt --all -- --check`: **PASS** (exit 0)
+- `cargo clippy --workspace --all-targets -- -D warnings`: **PASS** (0 warnings; `Finished dev profile`)
+- `cargo test --workspace`: **PASS**
+  - `exec-core`: `13 passed; 0 failed; 0 ignored`
+  - `planner`: `10 passed; 0 failed; 0 ignored`
+  - `windows-backend`: `2 passed; 0 failed; 0 ignored`
+  - `ovr1d3` / doc-tests: `0 passed; 0 failed`
+- `npx tsc --noEmit`: **PASS** (0 errors)
+- `npm run build`: **PASS** (`vite build` succeeded in 353ms; `dist/assets/index-BUGb9VHd.js 353.76 kB`)
+
+### Open Issues / Notes
+- `rustls 0.23.49` deprecates `rustls::crypto::ring::default_provider()` (no post-quantum support). Scoped `#[allow(deprecated)]` applied in `crates/planner/src/connector.rs` because `aws-lc-rs` requires `cmake`/`nasm` which are absent on this Linux host.
+- `WindowsCredentialStore` (`#[cfg(windows)]`) was verified against the `windows 0.101.0` crate source on disk, but Windows compilation and runtime testing await GitHub Actions CI (`windows-build`) and execution on Windows.
+- Live Gemini & Groq API verification requires the user to run `crates/planner/examples/smoke.rs` with their own `GEMINI_API_KEY` / `GROQ_API_KEY`.
+- `cargo-xwin` is not installed yet on the Linux host.
+
+### Next Milestone
+- **Step 4:** `windows-backend` `observe()` + `DryRun` & `Guide` (Spec M1–M2) — after user runs the live smoke test and verifies Windows CI build for Step 3.
