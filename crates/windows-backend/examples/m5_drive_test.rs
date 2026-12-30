@@ -1,18 +1,19 @@
 //! Standalone Spec M5 verification binary for Windows (`Drive` mode `SendInput`).
 //!
-//! 1. Opens/focuses Notepad, writes a unique line, and saves to a temp file 5 times.
+//! 1. Focuses Notepad, writes a unique line with paced chunked Unicode input, and saves
+//!    to a temp file 5 times (polling disk for Notepad's asynchronous flush).
 //! 2. Runs a mid-typing pause/stop stress test: types a long chunked string and prompts
 //!    you to press `Esc ×2` mid-typing, verifying cancellation and zero stuck modifier keys.
 
 #[cfg(windows)]
 mod win {
     use exec_core::engine::Backend;
-    use exec_core::types::{Action, Mode, Outcome};
+    use exec_core::types::{Action, Mode};
     use std::fs;
     use std::io::{self, Write};
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::thread;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, VK_CONTROL, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU,
         VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
@@ -20,6 +21,9 @@ mod win {
     use windows_backend::{
         enable_per_monitor_dpi_aware, global_safety, input_drive, start_input_hooks, WindowsBackend,
     };
+
+    const DISK_FLUSH_TIMEOUT: Duration = Duration::from_millis(2_500);
+    const DISK_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
     fn wait_enter(prompt: &str) {
         print!("{prompt}");
@@ -49,6 +53,22 @@ mod win {
             .collect()
     }
 
+    fn poll_file_until_matches(path: &Path, expected: &str) -> (bool, String) {
+        let deadline = Instant::now() + DISK_FLUSH_TIMEOUT;
+        let mut last = String::new();
+        while Instant::now() < deadline {
+            if let Ok(raw) = fs::read_to_string(path) {
+                let normalized = raw.trim_end_matches(['\r', '\n']);
+                if normalized == expected {
+                    return (true, normalized.to_string());
+                }
+                last = normalized.to_string();
+            }
+            thread::sleep(DISK_POLL_INTERVAL);
+        }
+        (false, last)
+    }
+
     pub fn run() {
         enable_per_monitor_dpi_aware();
         let _hooks = match start_input_hooks() {
@@ -65,15 +85,19 @@ mod win {
         let file_path = dir.join("drive_test.txt");
         let _ = fs::write(&file_path, "");
         println!("Temp file: {}", file_path.display());
-        println!("Please open that file in Notepad first (so Ctrl+S saves directly without Save As dialog),");
+        println!(
+            "Please open that file in Notepad first (so Ctrl+S saves directly without Save As dialog),"
+        );
         println!("or run `notepad.exe \"{}\"`.", file_path.display());
         wait_enter("Press Enter when Notepad is open with that file visible... ");
+        thread::sleep(Duration::from_millis(250));
 
         let mut backend = WindowsBackend::new();
         let windows = backend.list_windows().unwrap_or_default();
         let Some(notepad) = windows
             .iter()
             .find(|w| w.app == "notepad.exe" || w.title.to_ascii_lowercase().contains("notepad"))
+            .cloned()
         else {
             eprintln!("ERROR: Notepad window not found.");
             std::process::exit(1);
@@ -86,40 +110,64 @@ mod win {
         for i in 1..=5 {
             global_safety().start_new_task(true);
             let cancel = global_safety().cancel_flag();
-            let snap = match backend.observe() {
-                Ok(s) => s,
-                Err(e) => {
-                    eprintln!("Iter {i}: observe failed: {e}");
-                    continue;
-                }
-            };
+            let _ = input_drive::wait_modifiers_released(cancel);
             let _ = backend.focus_window(notepad.index);
-            thread::sleep(Duration::from_millis(150));
+            thread::sleep(Duration::from_millis(200));
 
-            let expected = format!("0VR1D3 M5 Drive run #{i}/5 — verified SendInput");
-            // Select all & type directly using M5 Drive helpers so Notepad handles it uniformly.
-            let res = input_drive::press_key_chord(hwnd, "ctrl+a", cancel)
-                .and_then(|()| input_drive::type_text_chunked(hwnd, &expected, cancel))
-                .and_then(|()| input_drive::press_key_chord(hwnd, "ctrl+s", cancel));
-
-            thread::sleep(Duration::from_millis(350));
-            let disk = fs::read_to_string(&file_path).unwrap_or_default();
-            let ok = res.is_ok() && disk.contains(&expected);
-            println!(
-                "Run {i}/5: {} (res={res:?}, disk_len={})",
-                if ok { "PASS" } else { "FAIL" },
-                disk.len()
-            );
-            if ok {
-                passed += 1;
+            if let Err(e) = input_drive::ensure_foreground_target(hwnd) {
+                eprintln!("Run {i}/5: FAIL (Notepad not foreground: {e})");
+                continue;
             }
-            let _ = snap;
+
+            // Click center of the editor area on the first iteration so keyboard focus is
+            // guaranteed inside RichEditD2DPT even after switching from PowerShell.
+            if i == 1 {
+                if let Ok(snap) = backend.observe() {
+                    if let Some(editor) = snap
+                        .elements
+                        .iter()
+                        .find(|e| (e.role == "document" || e.role == "edit") && !e.is_password)
+                    {
+                        if editor.rect.w > 0 && editor.rect.h > 0 {
+                            let cx = editor.rect.x + editor.rect.w / 2;
+                            let cy = editor.rect.y + editor.rect.h / 2;
+                            let _ = input_drive::click_at(hwnd, cx, cy, false, false, cancel);
+                            thread::sleep(Duration::from_millis(120));
+                        }
+                    }
+                }
+            }
+
+            let expected = format!("0VR1D3 M5 Drive run #{i}/5 - verified SendInput");
+            let res = input_drive::replace_text_via_drive(hwnd, &expected, cancel).and_then(|()| {
+                thread::sleep(Duration::from_millis(50));
+                input_drive::press_key_chord(hwnd, "ctrl+s", cancel)
+            });
+
+            let (matched, actual) = if res.is_ok() {
+                poll_file_until_matches(&file_path, &expected)
+            } else {
+                let raw = fs::read_to_string(&file_path).unwrap_or_default();
+                (false, raw.trim_end_matches(['\r', '\n']).to_string())
+            };
+
+            if res.is_ok() && matched {
+                println!("Run {i}/5: PASS (len={})", actual.len());
+                passed += 1;
+            } else {
+                println!(
+                    "Run {i}/5: FAIL (res={res:?}, expected_len={}, disk_len={}, expected={expected:?}, actual={actual:?})",
+                    expected.chars().count(),
+                    actual.chars().count()
+                );
+            }
         }
 
         println!("\n--- Stress Test: Mid-Typing Esc x2 Stop ---");
         println!("Click into Notepad's blank area, then press Enter here.");
         println!("Once typing begins, press PHYSICAL Esc TWICE within 500 ms!");
         wait_enter("Press Enter to start 400-character chunked typing... ");
+        thread::sleep(Duration::from_millis(250));
 
         let _ = backend.focus_window(notepad.index);
         thread::sleep(Duration::from_millis(300));
@@ -145,7 +193,6 @@ mod win {
             Mode::Drive,
             cancel,
         );
-        let _ = Outcome::NoChange;
 
         if passed == 5 && stuck.is_empty() && (cancelled || paused) {
             println!("\nM5 DRIVE TEST: PASS (5/5 saves, clean stop, zero stuck keys)");

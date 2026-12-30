@@ -9,9 +9,9 @@
 //!   them in LIFO order on stop, pause, error, or panic (zero stuck keys).
 
 use crate::input_math::{
-    interpolate_mouse_path, parse_key_chord, split_typing_chunks, HeldInputTracker, KeySpec,
-    MouseButton, TextSegment, MODIFIER_WAIT_MAX_MS, MOUSE_MOVE_DURATION_MS, MOUSE_MOVE_STEPS,
-    TYPING_CHUNK_CHARS,
+    interpolate_mouse_path, parse_key_chord, split_typing_chunks, utf16_char_units,
+    HeldInputTracker, KeySpec, MouseButton, TextSegment, CHAR_PACING_MS, EDIT_CLEAR_SETTLE_MS,
+    MODIFIER_WAIT_MAX_MS, MOUSE_MOVE_DURATION_MS, MOUSE_MOVE_STEPS, TYPING_CHUNK_CHARS,
 };
 use crate::safety_state::{global_safety, OVR1D3_EXTRA_INFO};
 use crate::uia_worker::virtual_desktop;
@@ -377,8 +377,20 @@ pub fn scroll_wheel(
     send_inputs(&[make_mouse_input(0, 0, delta, flag)])
 }
 
+fn sleep_check_stop(total_ms: u64, cancel: &AtomicBool) -> Result<(), String> {
+    let deadline = Instant::now() + Duration::from_millis(total_ms);
+    while Instant::now() < deadline {
+        check_stop_or_pause(cancel)?;
+        let rem = deadline.saturating_duration_since(Instant::now());
+        thread::sleep(rem.min(Duration::from_millis(10)));
+    }
+    check_stop_or_pause(cancel)
+}
+
 /// Type Unicode text in chunks of 20 characters, converting `\n` / `\r\n` to `Shift+Enter`,
 /// and checking `cancel`, `paused`, and foreground focus between chunks.
+/// Inside each chunk, characters are paced individually (`CHAR_PACING_MS`) so WinUI 3
+/// editors (like Windows 11 Notepad `RichEditD2DPT`) do not drop or reorder bursts.
 pub fn type_text_chunked(
     target_hwnd: isize,
     text: &str,
@@ -393,12 +405,17 @@ pub fn type_text_chunked(
 
         match seg {
             TextSegment::Text(chunk) => {
-                let mut inputs = Vec::with_capacity(chunk.len() * 2);
-                for unit in chunk.encode_utf16() {
-                    inputs.push(make_unicode_input(unit, false));
-                    inputs.push(make_unicode_input(unit, true));
+                for units in utf16_char_units(&chunk) {
+                    check_stop_or_pause(cancel)?;
+                    ensure_foreground_target(target_hwnd)?;
+                    let mut inputs = Vec::with_capacity(units.len() * 2);
+                    for unit in units {
+                        inputs.push(make_unicode_input(unit, false));
+                        inputs.push(make_unicode_input(unit, true));
+                    }
+                    send_inputs(&inputs)?;
+                    sleep_check_stop(CHAR_PACING_MS, cancel)?;
                 }
-                send_inputs(&inputs)?;
             }
             TextSegment::ShiftEnter => {
                 let mut guard = InputGuard::new();
@@ -415,11 +432,26 @@ pub fn type_text_chunked(
                 thread::sleep(Duration::from_millis(16));
                 guard.key_up(enter);
                 guard.key_up(shift);
+                sleep_check_stop(CHAR_PACING_MS, cancel)?;
             }
         }
-        thread::sleep(Duration::from_millis(12));
+        sleep_check_stop(12, cancel)?;
     }
     Ok(())
+}
+
+/// Cleanly replace the focused control's contents via `Ctrl+A`, settle, `BackSpace`, settle,
+/// and paced chunked Unicode typing so WinUI 3 editors never concatenate old and new text.
+pub fn replace_text_via_drive(
+    target_hwnd: isize,
+    text: &str,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
+    press_key_chord(target_hwnd, "ctrl+a", cancel)?;
+    sleep_check_stop(EDIT_CLEAR_SETTLE_MS, cancel)?;
+    press_key_chord(target_hwnd, "backspace", cancel)?;
+    sleep_check_stop(EDIT_CLEAR_SETTLE_MS, cancel)?;
+    type_text_chunked(target_hwnd, text, cancel)
 }
 
 /// Press a keyboard chord (e.g., `"ctrl+s"`, `"tab"`, `"shift+tab"`, `"enter"`).
@@ -439,6 +471,7 @@ pub fn press_key_chord(target_hwnd: isize, keys: &str, cancel: &AtomicBool) -> R
     guard.key_down(chord.key)?;
     thread::sleep(Duration::from_millis(20));
     guard.key_up(chord.key);
-    // Remaining modifiers are released in LIFO order by `InputGuard::drop`.
+    drop(guard);
+    thread::sleep(Duration::from_millis(20));
     Ok(())
 }

@@ -15,6 +15,11 @@ use std::io::Cursor;
 pub const MAX_SCREENSHOT_WIDTH: u32 = 1280;
 /// Maximum Unicode scalar values sent in a single `KEYEVENTF_UNICODE` typing chunk.
 pub const TYPING_CHUNK_CHARS: usize = 20;
+/// Delay (ms) between individual characters inside a chunk so WinUI 3 controls
+/// (e.g., Windows 11 Notepad `RichEditD2DPT`) never drop or reorder bursts.
+pub const CHAR_PACING_MS: u64 = 8;
+/// Short settle delay (ms) after selection-clear keys (`Ctrl+A`, `BackSpace`) or `Ctrl+S`.
+pub const EDIT_CLEAR_SETTLE_MS: u64 = 50;
 /// Target total duration for visible virtual pointer movement.
 pub const MOUSE_MOVE_DURATION_MS: u64 = 150;
 /// Number of interpolation steps along a virtual pointer move path.
@@ -606,6 +611,18 @@ pub fn split_typing_chunks(text: &str, max_chars: usize) -> Vec<TextSegment> {
     segments
 }
 
+/// Group a text chunk into per-character UTF-16 code-unit sequences so BMP characters
+/// are sent one down+up pair at a time and astral characters (surrogate pairs) stay intact.
+pub fn utf16_char_units(chunk: &str) -> Vec<Vec<u16>> {
+    let mut out = Vec::with_capacity(chunk.chars().count());
+    let mut tmp = [0u16; 2];
+    for ch in chunk.chars() {
+        let encoded = ch.encode_utf16(&mut tmp);
+        out.push(encoded.to_vec());
+    }
+    out
+}
+
 /// Safe launch target discovered from the Windows Start Menu or AppsFolder.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StartMenuTarget {
@@ -939,6 +956,15 @@ mod tests {
         assert_eq!(segs_utf8.len(), 2);
         assert_eq!(segs_utf8[0], TextSegment::Text("é".repeat(20)));
         assert_eq!(segs_utf8[1], TextSegment::Text("é".repeat(5)));
+
+        // Per-character UTF-16 grouping keeps surrogate pairs together.
+        let units = utf16_char_units("a😀é");
+        assert_eq!(units.len(), 3);
+        assert_eq!(units[0].len(), 1);
+        assert_eq!(units[1].len(), 2); // surrogate pair for 😀
+        assert_eq!(units[2].len(), 1);
+        assert_eq!(CHAR_PACING_MS, 8);
+        assert_eq!(EDIT_CLEAR_SETTLE_MS, 50);
     }
 
     #[test]

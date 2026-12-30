@@ -1,10 +1,11 @@
 //! Standalone Spec M6 verification binary for Windows (WGC `screenshot` + `click_point`).
 //!
 //! 1. Finds (or opens) Microsoft Paint (`mspaint.exe`).
-//! 2. Captures a single-window WGC screenshot, saves it to `ovr1d3_m6_paint.png` for manual
-//!    inspection (verify `<= 1280 px` wide and 0VR1D3 windows are hidden).
-//! 3. Prints exact `CaptureMeta`, then calls `click_point(x, y)` in `Mode::Drive` on the chosen
-//!    spot inside Paint's canvas (defaults to center, or pass `x y` CLI args).
+//! 2. Captures a single-window WGC screenshot via `backend.perform(&Action::Screenshot, ...)`
+//!    (so `last_capture` is stored through the exact production path), saves the returned PNG
+//!    bytes to `ovr1d3_m6_paint.png` for inspection (`<= 1280 px` wide, 0VR1D3 hidden).
+//! 3. Prints exact `CaptureMeta`, waits for user to pick Brush/Pencil, re-focuses Paint
+//!    (preserving `last_capture`), and executes `click_point(x, y)` in `Mode::Drive`.
 
 #[cfg(windows)]
 mod win {
@@ -134,12 +135,28 @@ mod win {
         }
 
         wait_enter("Select the Brush/Pencil tool in Paint, keep Paint visible, then press Enter to click_point... ");
-        if let Ok(ws) = backend.list_windows() {
-            if let Some(pw) = ws.iter().find(|w| w.hwnd == target_hwnd) {
-                let _ = backend.focus_window(pw.index);
+        thread::sleep(Duration::from_millis(200));
+
+        // Re-focus Paint so PowerShell doesn't hold foreground focus; backend preserves
+        // `last_capture` when re-focusing the same target HWND.
+        match backend.list_windows() {
+            Ok(ws) => {
+                if let Some(pw) = ws.iter().find(|w| w.hwnd == target_hwnd) {
+                    if let Err(e) = backend.focus_window(pw.index) {
+                        eprintln!("WARNING: focus_window(Paint) failed: {e}");
+                    }
+                } else {
+                    eprintln!("WARNING: Paint HWND {target_hwnd:#x} not found during refocus");
+                }
             }
+            Err(e) => eprintln!("WARNING: list_windows failed during refocus: {e}"),
         }
         thread::sleep(Duration::from_millis(350));
+
+        if backend.last_capture_meta().is_none() {
+            eprintln!("FAIL: last_capture metadata was lost before click_point");
+            std::process::exit(1);
+        }
 
         global_safety().start_new_task(true);
         let cancel = global_safety().cancel_flag();

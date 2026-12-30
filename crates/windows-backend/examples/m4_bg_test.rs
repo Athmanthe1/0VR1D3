@@ -1,10 +1,13 @@
 //! Standalone Spec M4 verification binary for Windows (`Background` UIA actions).
 //!
-//! Launches a test against an already-running `safety_test_app.exe` window:
-//! 1. Finds `safety_test_app.exe` (never steals focus).
-//! 2. Gives you 5 seconds to click into Notepad (or another app) and type continuously.
-//! 3. Fills the test app's Message text box via UIA `ValuePattern` in `Mode::Background`.
-//! 4. Verifies that the text changed, the mouse did NOT move, and focus was NOT stolen.
+//! Runs against an already-running `safety_test_app.exe` window:
+//! 1. Finds `safety_test_app.exe` and reads its edit control (never steals focus).
+//! 2. Gives you 5 seconds to click into Notepad (or another app) and keep typing.
+//! 3. Immediately AFTER the countdown (right before `perform()`), samples foreground
+//!    HWND and cursor position, verifies another window is focused, and calls `SetText`
+//!    via UIA `ValuePattern` in `Mode::Background`.
+//! 4. Verifies text updated, foreground HWND stayed identical (and != target), and mouse
+//!    position stayed identical strictly across `perform()`.
 
 #[cfg(windows)]
 mod win {
@@ -43,27 +46,20 @@ mod win {
             std::process::exit(1);
         };
 
+        let target_hwnd = target.hwnd;
         println!(
-            "Target locked: \"{}\" ({}) HWND={:#x}",
-            target.title, target.app, target.hwnd
+            "Target locked: \"{}\" ({}) HWND={target_hwnd:#x}",
+            target.title, target.app
         );
-        println!("Click into Notepad (or another window) and start typing now.");
-        for sec in (1..=5).rev() {
-            println!("  Running Background SetText in {sec}s...");
-            thread::sleep(Duration::from_secs(1));
-        }
-
-        let fg_before = unsafe { GetForegroundWindow() }.0 as isize;
-        let cur_before = cursor_pos();
 
         let mut backend = WindowsBackend::new();
-        backend.set_target_hwnd(target.hwnd);
+        backend.set_target_hwnd(target_hwnd);
         let cancel = AtomicBool::new(false);
 
         let snap = match backend.observe() {
             Ok(s) => s,
             Err(e) => {
-                eprintln!("FAIL: observe() failed: {e}");
+                eprintln!("FAIL: initial observe() failed: {e}");
                 std::process::exit(1);
             }
         };
@@ -80,16 +76,27 @@ mod win {
             std::process::exit(1);
         };
 
+        println!("Click into Notepad (or another window) and keep typing.");
+        println!("Once the countdown reaches 0, keep your hands OFF the mouse.");
+        for sec in (1..=5).rev() {
+            println!("  Running Background SetText in {sec}s...");
+            thread::sleep(Duration::from_secs(1));
+        }
+
+        // Sample strictly around the Background perform() call (AFTER the countdown).
+        let fg_before = unsafe { GetForegroundWindow() }.0 as isize;
+        let cur_before = cursor_pos();
+
         let marker = "0VR1D3 Background UIA OK — zero focus theft";
         let action = Action::SetText {
             element: edit.id,
             text: marker.into(),
         };
         let outcome = backend.perform(&action, &snap, Mode::Background, &cancel);
-        println!("Action outcome: {outcome:?}");
 
         let fg_after = unsafe { GetForegroundWindow() }.0 as isize;
         let cur_after = cursor_pos();
+        println!("Action outcome: {outcome:?}");
 
         let after_snap = match backend.observe() {
             Ok(s) => s,
@@ -106,9 +113,14 @@ mod win {
             .unwrap_or_default();
 
         let text_ok = observed_val == marker && !matches!(outcome, Outcome::Failed(_));
-        let focus_ok = fg_before == fg_after;
-        let mouse_ok = cur_before == cur_after;
+        let other_app_focused = fg_before != 0 && fg_before != target_hwnd;
+        let focus_ok = other_app_focused && fg_after == fg_before && fg_after != target_hwnd;
+        let mouse_ok = cur_before.is_some() && cur_before == cur_after;
 
+        println!(
+            "Other app focus: {} (fg_before={fg_before:#x}, target={target_hwnd:#x})",
+            if other_app_focused { "PASS" } else { "FAIL" }
+        );
         println!(
             "Text updated:    {} ({observed_val:?})",
             if text_ok { "PASS" } else { "FAIL" }

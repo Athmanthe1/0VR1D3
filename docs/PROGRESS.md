@@ -346,3 +346,18 @@ Ran Trail of Bits `rust-review` Phase A scans + manual deep audit across `crates
 ### Open Issues / Next Milestone
 - Windows MSVC compilation and physical M4–M6 runtime tests (`m4_bg_test.exe` against `safety_test_app.exe`, `m5_drive_test.exe` on Notepad + `Esc ×2` stress test, `m6_paint_test.exe` on Paint + inspecting `ovr1d3_m6_paint.png`) await push + CI artifact run on Windows.
 - Next milestone after Step 6 passes on Windows: **Step 7** — End-to-end Planner (Spec M7).
+
+### Step 6 Windows Test Bug Fixes (M4 / M5 / M6)
+First Windows run confirmed core Win32 primitives worked (`M4 ValuePattern`, `M5 Esc ×2 stop + zero stuck modifiers`, `M6 WGC 1520x952 -> 1280x802`), and surfaced three targeted bugs fixed here:
+1. **Fix 1 — M4 harness timing (`crates/windows-backend/examples/m4_bg_test.rs`):**
+   - Moved `fg_before` / `cur_before` sampling to **immediately after** the 5-second countdown (right before `perform()`), locked target + ran initial `observe()` before countdown, and explicitly verified `fg_before != target_hwnd`, `fg_after == fg_before`, and `cur_after == cur_before` strictly across `perform()`.
+   - Audited `Background` `click` / `set_text` / `scroll` paths: confirmed zero `SetForegroundWindow`, `SetFocus`, or `SendInput` calls (`SetForegroundWindow` exists only in `focus_hwnd`; `SetFocus` exists only inside `Drive` `set_text` fallback).
+2. **Fix 2 — M5 Win11 Notepad `RichEditD2DPT` pacing & test flush polling (`input_math.rs`, `input_drive.rs`, `backend.rs`, `examples/m5_drive_test.rs`):**
+   - Replaced instantaneous 20-char `SendInput` burst with per-character `KEYEVENTF_UNICODE` pacing (`CHAR_PACING_MS = 8 ms`, grouping surrogate pairs intact via `utf16_char_units`) while keeping the 20-char chunk checks and checking `cancel`/`paused`/foreground per character.
+   - Added `replace_text_via_drive` (`Ctrl+A` → `50 ms` settle → `BackSpace` → `50 ms` settle → paced chunked typing) and wired it into both `backend.rs` (`Drive` `set_text` fallback) and `m5_drive_test.rs`.
+   - Updated `press_key_chord` to drop `InputGuard` (releasing modifiers) + `20 ms` settle before returning.
+   - Updated `m5_drive_test.rs` to wait for Enter release, focus/verify Notepad foreground before each run, click the editor once on run 1, poll disk every `100 ms` up to `2.5 s` for Notepad's async flush, and print `expected_len`, `disk_len`, `expected`, and `actual` on mismatch.
+3. **Fix 3 — M6 `last_capture` preservation (`backend.rs`, `examples/m6_paint_test.rs`):**
+   - Fixed `focus_window` and `set_target_hwnd` so `self.last_capture` is cleared **only** when switching to a different `target_hwnd` (re-focusing Paint after picking Brush/Pencil now preserves `last_capture` while switching apps still invalidates stale capture metadata).
+   - Updated `m6_paint_test.rs` to log refocus warnings and explicitly assert `last_capture_meta().is_some()` before `Action::ClickPoint`.
+- **Verification (Linux Host):** `cargo fmt --all -- --check` PASS, `cargo clippy --workspace --all-targets -- -D warnings` PASS (`No issues found`), `cargo test --workspace` PASS (`61 passed (9 suites, 0.64s)`, including `utf16_char_units`/pacing constant checks and `set_target_hwnd` same-vs-different `last_capture` preservation assertions).

@@ -173,9 +173,13 @@ impl WindowsBackend {
     }
 
     /// Explicitly target a specific top-level window handle (used by M4–M6 test runners).
+    /// Clears cached screenshot metadata only when switching to a different window.
     pub fn set_target_hwnd(&mut self, hwnd: isize) {
-        self.target_hwnd = if hwnd == 0 { None } else { Some(hwnd) };
-        self.last_capture = None;
+        let next = if hwnd == 0 { None } else { Some(hwnd) };
+        if self.target_hwnd != next {
+            self.last_capture = None;
+        }
+        self.target_hwnd = next;
     }
 
     /// Return raw tracked target HWND (`None` until captured or on non-Windows).
@@ -228,8 +232,10 @@ impl WindowsBackend {
         #[cfg(windows)]
         {
             crate::uia_worker::focus_hwnd(win.hwnd)?;
+            if self.target_hwnd != Some(win.hwnd) {
+                self.last_capture = None;
+            }
             self.target_hwnd = Some(win.hwnd);
-            self.last_capture = None;
             Ok(format!("focused {} ({})", win.index, win.app))
         }
         #[cfg(not(windows))]
@@ -520,10 +526,7 @@ impl WindowsBackend {
                         return Outcome::Failed(e);
                     }
                 }
-                if let Err(e) = crate::input_drive::press_key_chord(hwnd, "ctrl+a", cancel) {
-                    return Outcome::Failed(e);
-                }
-                if let Err(e) = crate::input_drive::type_text_chunked(hwnd, text, cancel) {
+                if let Err(e) = crate::input_drive::replace_text_via_drive(hwnd, text, cancel) {
                     return Outcome::Failed(e);
                 }
                 self.finish_mutating_action(before_fp, "typed via SendInput".into(), cancel)
@@ -897,8 +900,42 @@ mod tests {
 
     #[test]
     fn settle_helper_and_capture_meta_initialized() {
-        let backend = WindowsBackend::new();
+        let mut backend = WindowsBackend::new();
         assert_eq!(backend.target_hwnd(), None);
+        assert!(backend.last_capture_meta().is_none());
+
+        let meta = CaptureMeta::from_dimensions(
+            Rect {
+                x: 100,
+                y: 80,
+                w: 1520,
+                h: 952,
+            },
+            1520,
+            952,
+        )
+        .unwrap();
+        backend.set_target_hwnd(0x1234);
+        backend.last_capture = Some(meta);
+
+        // Re-targeting the same HWND preserves screenshot metadata (e.g., re-focusing Paint).
+        backend.set_target_hwnd(0x1234);
+        assert!(backend.last_capture_meta().is_some());
+
+        // Switching to a different HWND or clearing target invalidates stale capture metadata.
+        backend.set_target_hwnd(0x5678);
+        assert!(backend.last_capture_meta().is_none());
+        backend.last_capture = CaptureMeta::from_dimensions(
+            Rect {
+                x: 0,
+                y: 0,
+                w: 800,
+                h: 600,
+            },
+            800,
+            600,
+        );
+        backend.set_target_hwnd(0);
         assert!(backend.last_capture_meta().is_none());
     }
 
