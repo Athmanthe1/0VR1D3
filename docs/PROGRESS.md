@@ -294,3 +294,9 @@ Ran Trail of Bits `rust-review` Phase A scans + manual deep audit across `crates
 ### Open Issues / Next Milestone
 - Windows MSVC compilation and physical hardware testing of `m3_hook_test.exe`, `safety_test_app.exe`, and `ovr1d3.exe` (plus confirming latency drop from ~1.5 min on `Guide` tasks) await push + CI artifact run on Windows.
 - Next milestone after Step 5 passes physically on Windows: **Step 6** — UIA Actions (`Background`), `SendInput` (`Drive`), and WGC (`screenshot`/`click_point`) (Spec M4–M6).
+
+### Step 5 Windows MSVC Fix
+- **CI Error Fixed (`crates/windows-backend/src/uia_worker.rs`):** Resolved `E0382: borrow of moved value: is_password_res` by evaluating `let password_unknown = is_password_res.is_err();` before `let is_password = is_password_res.unwrap_or(false);`.
+- **Proactive Example Fix (`crates/windows-backend/examples/safety_test_app.rs`):** Fixed lurking `E0605` non-primitive cast on `hbrBackground` (`(COLOR_WINDOW.0 + 1) as isize as *mut core::ffi::c_void`, since `SYS_COLOR_INDEX.0` is `i32`).
+- **Full `#[cfg(windows)]` Audit:** Verified all 16 `windows = "0.101.0"` feature flags, every `use windows::Win32::...` symbol, every raw pointer cast, and `IUIAutomationElement` cached-property method signatures directly against unpacked `windows-0.101.0` source.
+- **Verification (Linux Host):** `cargo fmt --all -- --check` PASS, `cargo clippy --workspace --all-targets -- -D warnings` PASS (0 warnings), `cargo test --workspace` PASS (`54 passed; 0 failed`), `npx tsc --noEmit` PASS, `npm run build` PASS (`211ms`).

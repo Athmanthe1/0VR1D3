@@ -676,9 +676,9 @@ fn observe_on_mta_thread(
             let is_password_res = unsafe { node.CachedIsPassword() }
                 .or_else(|_| unsafe { node.CurrentIsPassword() })
                 .map(BOOL::as_bool);
-            let is_password = is_password_res.unwrap_or(false);
             // Fail closed: never read value if `is_password` is true OR could not be determined.
             let password_unknown = is_password_res.is_err();
+            let is_password = is_password_res.unwrap_or(false);
             let name = unsafe { node.CachedName() }
                 .or_else(|_| unsafe { node.CurrentName() })
                 .map(|b| String::from_utf16_lossy(&b))

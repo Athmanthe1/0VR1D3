@@ -290,7 +290,7 @@ mod win {
             lpfnWndProc: Some(wnd_proc),
             hInstance: hinst,
             hCursor: unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default(),
-            hbrBackground: HBRUSH((COLOR_WINDOW.0 + 1) as *mut core::ffi::c_void),
+            hbrBackground: HBRUSH((COLOR_WINDOW.0 + 1) as isize as *mut core::ffi::c_void),
             lpszClassName: class_name,
             ..Default::default()
         };
