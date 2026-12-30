@@ -11,26 +11,34 @@ use exec_core::types::Mode;
 use planner::{ApiKey, Connector, ModelInfo, MultiProviderPlanner, Provider, ProviderTarget};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 use tauri::menu::{MenuBuilder, MenuItemBuilder};
 use tauri::tray::TrayIconBuilder;
 use tauri::{
     AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, State, WebviewUrl,
     WebviewWindowBuilder,
 };
-use windows_backend::{SecretStore, WindowsBackend};
+use windows_backend::{
+    global_safety, monotonic_ms, InputHookHandle, PhysicalClickVerdict, SecretStore,
+    WindowsBackend, APPROVAL_TIMEOUT_SECS, PHYSICAL_CLICK_WINDOW_MS,
+};
 
 pub const ORB_WINDOW_LABEL: &str = "OrbWindow";
 pub const COMMAND_BAR_LABEL: &str = "CommandBarWindow";
 pub const SETTINGS_LABEL: &str = "SettingsWindow";
+pub const APPROVAL_CARD_LABEL: &str = "ApprovalCardWindow";
 const STATE_EVENT: &str = "ovr1d3://state";
 const TASK_EVENT: &str = "ovr1d3://task";
+const APPROVAL_WARNING_EVENT: &str = "ovr1d3://approval-warning";
 
 const COMMAND_BAR_WIDTH: f64 = 580.0;
 const COMMAND_BAR_MIN_HEIGHT: f64 = 64.0;
 const COMMAND_BAR_MAX_HEIGHT: f64 = 360.0;
+const APPROVAL_CARD_WIDTH: f64 = 420.0;
+const APPROVAL_CARD_HEIGHT: f64 = 276.0;
 
 /// Non-secret session preferences synchronized across lazy windows.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -61,7 +69,7 @@ impl Default for SessionPrefs {
     }
 }
 
-/// Live status event emitted to `CommandBarWindow` during `DryRun` / `Guide` execution.
+/// Live status event emitted to `CommandBarWindow` during task execution.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskUpdate {
     pub status: String, // "running" | "done" | "stopped" | "failed"
@@ -70,6 +78,32 @@ pub struct TaskUpdate {
     pub active_step: String,
     pub summary: String,
     pub metrics: Option<StepMetrics>,
+    pub paused: bool,
+}
+
+/// Non-secret payload shown in the lazy `ApprovalCardWindow`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApprovalPayload {
+    pub token: u64,
+    pub action: String,
+    pub target: String,
+    pub reason: String,
+    pub timeout_secs: u64,
+}
+
+/// Logical CSS rect of the Approve button reported by `ApprovalCardWindow`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ButtonRectDto {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+    pub device_pixel_ratio: f64,
+}
+
+struct PendingApproval {
+    payload: ApprovalPayload,
+    tx: mpsc::SyncSender<bool>,
 }
 
 /// Shared Tauri-managed application state.
@@ -77,20 +111,31 @@ pub struct AppState {
     secrets: Box<dyn SecretStore>,
     connector: Connector,
     prefs: Mutex<SessionPrefs>,
-    task_cancel: Arc<AtomicBool>,
     task_running: Arc<AtomicBool>,
+    pending_approval: Arc<Mutex<Option<PendingApproval>>>,
+    next_approval_token: Arc<AtomicU64>,
+    _input_hooks: Option<InputHookHandle>,
 }
 
 impl AppState {
     fn new() -> Result<Self, String> {
         let connector = Connector::new()
             .map_err(|e| format!("failed to initialize HTTP model connector: {e}"))?;
+        let input_hooks = match windows_backend::start_input_hooks() {
+            Ok(h) => Some(h),
+            Err(err) => {
+                eprintln!("[0VR1D3] warning: input hooks unavailable: {err}");
+                None
+            }
+        };
         Ok(Self {
             secrets: windows_backend::default_store(),
             connector,
             prefs: Mutex::new(SessionPrefs::default()),
-            task_cancel: Arc::new(AtomicBool::new(false)),
             task_running: Arc::new(AtomicBool::new(false)),
+            pending_approval: Arc::new(Mutex::new(None)),
+            next_approval_token: Arc::new(AtomicU64::new(1)),
+            _input_hooks: input_hooks,
         })
     }
 
@@ -330,8 +375,123 @@ fn focus_existing_window(win: &tauri::WebviewWindow) {
 struct RunningGuard(Arc<AtomicBool>);
 impl Drop for RunningGuard {
     fn drop(&mut self) {
+        global_safety().finish_task();
         self.0.store(false, Ordering::SeqCst);
     }
+}
+
+fn infer_target_from_action(what: &str) -> String {
+    if let Some((_, app)) = what.rsplit_once(" in ") {
+        let trimmed = app.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    "Active target window".to_string()
+}
+
+fn position_approval_card(app: &AppHandle, win: &tauri::WebviewWindow) {
+    if let Ok(Some(monitor)) = app.primary_monitor() {
+        let size = monitor.size();
+        let pos = monitor.position();
+        let scale = monitor.scale_factor();
+        let w_px = (APPROVAL_CARD_WIDTH * scale) as i32;
+        let h_px = (APPROVAL_CARD_HEIGHT * scale) as i32;
+        let x = pos.x + ((size.width as i32 - w_px) / 2).max(0);
+        let y = pos.y + ((size.height as i32 - h_px) / 3).max(0);
+        let _ = win.set_position(PhysicalPosition::new(x, y));
+    } else {
+        let _ = win.center();
+    }
+}
+
+fn ensure_approval_card(app: &AppHandle) -> Result<(), String> {
+    if let Some(win) = app.get_webview_window(APPROVAL_CARD_LABEL) {
+        focus_existing_window(&win);
+        return Ok(());
+    }
+    let win = WebviewWindowBuilder::new(
+        app,
+        APPROVAL_CARD_LABEL,
+        WebviewUrl::App("index.html".into()),
+    )
+    .title("0VR1D3 Approval Required")
+    .inner_size(APPROVAL_CARD_WIDTH, APPROVAL_CARD_HEIGHT)
+    .resizable(false)
+    .decorations(false)
+    .transparent(true)
+    .always_on_top(true)
+    .skip_taskbar(true)
+    .shadow(false)
+    .build()
+    .map_err(|e| {
+        let msg = format!("failed to open approval card: {e}");
+        eprintln!("[0VR1D3] {msg}");
+        msg
+    })?;
+    exclude_window_from_capture(&win);
+    position_approval_card(app, &win);
+    if let Err(err) = win.set_focus() {
+        eprintln!("[0VR1D3] set_focus() failed for {APPROVAL_CARD_LABEL}: {err}");
+    }
+    Ok(())
+}
+
+fn close_approval_card_async(app: &AppHandle) {
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        if let Some(win) = handle.get_webview_window(APPROVAL_CARD_LABEL) {
+            if let Err(err) = win.close() {
+                eprintln!("[0VR1D3] close() failed for {APPROVAL_CARD_LABEL}: {err}");
+            }
+        }
+    });
+}
+
+/// Compute the physical screen bounds of the Approve button inside `ApprovalCardWindow`,
+/// clamping strictly to the window's real `GetWindowRect` so a hostile frontend cannot
+/// expand the accepted hit area beyond the button or window.
+#[cfg(windows)]
+fn compute_approve_button_screen_rect(
+    win: &tauri::WebviewWindow,
+    button_rect: Option<&ButtonRectDto>,
+) -> Result<exec_core::types::Rect, String> {
+    let hwnd = win
+        .hwnd()
+        .map_err(|e| format!("cannot read approval window HWND: {e}"))?;
+    let win_rect = windows_backend::get_window_rect(hwnd.0 as isize)?;
+    if win_rect.w <= 0 || win_rect.h <= 0 {
+        return Err("approval window has empty bounds".into());
+    }
+    let Some(btn) = button_rect else {
+        return Err("missing Approve button bounds".into());
+    };
+    let dpr = if btn.device_pixel_ratio.is_finite() && btn.device_pixel_ratio > 0.0 {
+        btn.device_pixel_ratio.clamp(0.5, 4.0)
+    } else {
+        1.0
+    };
+    if !btn.x.is_finite() || !btn.y.is_finite() || !btn.w.is_finite() || !btn.h.is_finite() {
+        return Err("invalid Approve button coordinates".into());
+    }
+    let bx = (btn.x * dpr).round() as i32;
+    let by = (btn.y * dpr).round() as i32;
+    let bw = (btn.w * dpr).round() as i32;
+    let bh = (btn.h * dpr).round() as i32;
+    if bw <= 0 || bh <= 0 || bx < 0 || by < 0 {
+        return Err("Approve button bounds are out of range".into());
+    }
+    if bx.saturating_add(bw) > win_rect.w.saturating_add(2)
+        || by.saturating_add(bh) > win_rect.h.saturating_add(2)
+    {
+        return Err("Approve button bounds exceed approval window".into());
+    }
+    Ok(exec_core::types::Rect {
+        x: win_rect.x.saturating_add(bx),
+        y: win_rect.y.saturating_add(by),
+        w: bw,
+        h: bh,
+    })
 }
 
 struct TauriHuman {
@@ -340,20 +500,29 @@ struct TauriHuman {
     previous_step: Option<String>,
     active_step: String,
     last_metrics: Option<StepMetrics>,
+    pending_approval: Arc<Mutex<Option<PendingApproval>>>,
+    next_approval_token: Arc<AtomicU64>,
 }
 
 impl TauriHuman {
-    fn new(app: AppHandle, mode: Mode) -> Self {
+    fn new(
+        app: AppHandle,
+        mode: Mode,
+        pending_approval: Arc<Mutex<Option<PendingApproval>>>,
+        next_approval_token: Arc<AtomicU64>,
+    ) -> Self {
         Self {
             app,
             mode,
             previous_step: None,
             active_step: "Reading active window...".into(),
             last_metrics: None,
+            pending_approval,
+            next_approval_token,
         }
     }
 
-    fn emit(&self, status: &str, summary: &str) {
+    fn emit(&self, status: &str, summary: &str, paused: bool) {
         let _ = self.app.emit(
             TASK_EVENT,
             TaskUpdate {
@@ -362,7 +531,8 @@ impl TauriHuman {
                 previous_step: self.previous_step.clone(),
                 active_step: self.active_step.clone(),
                 summary: summary.to_string(),
-                metrics: self.last_metrics,
+                metrics: self.last_metrics.clone(),
+                paused,
             },
         );
     }
@@ -370,29 +540,98 @@ impl TauriHuman {
 
 impl Human for TauriHuman {
     fn approve(&mut self, what: &str, why: &str) -> bool {
-        // Step 4 is strictly read-only; physical approval card arrives in Step 5.
+        let token = self.next_approval_token.fetch_add(1, Ordering::Relaxed);
+        let payload = ApprovalPayload {
+            token,
+            action: what.to_string(),
+            target: infer_target_from_action(what),
+            reason: why.to_string(),
+            timeout_secs: APPROVAL_TIMEOUT_SECS,
+        };
+        let (tx, rx) = mpsc::sync_channel::<bool>(1);
+
+        {
+            let Ok(mut slot) = self.pending_approval.lock() else {
+                return false;
+            };
+            *slot = Some(PendingApproval { payload, tx });
+        }
+
         self.previous_step = Some(self.active_step.clone());
-        self.active_step = format!("Blocked (needs approval): {what}");
-        self.emit("running", why);
-        false
+        self.active_step = format!("Waiting for physical approval: {what}");
+        self.emit("running", why, false);
+
+        global_safety().set_approval_active(true);
+
+        // Spawn lazy ApprovalCardWindow asynchronously so WebView2 never deadlocks.
+        let handle = self.app.clone();
+        tauri::async_runtime::spawn(async move {
+            if let Err(err) = ensure_approval_card(&handle) {
+                eprintln!("[0VR1D3] {err}");
+            }
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(APPROVAL_TIMEOUT_SECS);
+        let mut decision = false;
+        while Instant::now() < deadline {
+            if global_safety().is_cancelled() || global_safety().take_approval_esc_declined() {
+                decision = false;
+                break;
+            }
+            match rx.try_recv() {
+                Ok(val) => {
+                    decision = val;
+                    break;
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    thread::sleep(Duration::from_millis(50));
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    decision = false;
+                    break;
+                }
+            }
+        }
+
+        global_safety().set_approval_active(false);
+        if let Ok(mut slot) = self.pending_approval.lock() {
+            if slot.as_ref().map(|p| p.payload.token) == Some(token) {
+                *slot = None;
+            }
+        }
+        close_approval_card_async(&self.app);
+        decision
     }
 
     fn ask(&mut self, question: &str) -> Option<String> {
         self.previous_step = Some(self.active_step.clone());
         self.active_step = question.to_string();
-        self.emit("running", "User reply required");
+        self.emit("running", "User reply required", false);
         None
     }
 
     fn notify(&mut self, line: &str) {
         self.previous_step = Some(self.active_step.clone());
         self.active_step = line.to_string();
-        self.emit("running", "");
+        self.emit("running", "", false);
+    }
+
+    fn wait_while_paused(&mut self) {
+        if !global_safety().is_paused() {
+            return;
+        }
+        self.emit("running", "Paused — physical input detected", true);
+        while global_safety().is_paused() && !global_safety().is_cancelled() {
+            thread::sleep(Duration::from_millis(50));
+        }
+        if !global_safety().is_cancelled() {
+            self.emit("running", "Resumed", false);
+        }
     }
 
     fn on_step_metrics(&mut self, metrics: StepMetrics) {
         self.last_metrics = Some(metrics);
-        self.emit("running", "");
+        self.emit("running", "", false);
     }
 }
 
@@ -453,9 +692,11 @@ fn start_task(
         return Err("A task is already running. Press Stop first.".into());
     }
 
-    state.task_cancel.store(false, Ordering::SeqCst);
-    let cancel = Arc::clone(&state.task_cancel);
+    // Clear cancel ONLY when a brand-new task starts (Spec M3).
+    global_safety().start_new_task(mode == Mode::Drive);
     let running = Arc::clone(&state.task_running);
+    let pending_approval = Arc::clone(&state.pending_approval);
+    let next_approval_token = Arc::clone(&state.next_approval_token);
     // Reuse the shared reqwest::Client / TLS connection pool across commands.
     let connector = state.connector.clone();
 
@@ -463,15 +704,16 @@ fn start_task(
         .name("ovr1d3-engine".into())
         .spawn(move || {
             let _running_guard = RunningGuard(running);
-            let mut human = TauriHuman::new(app.clone(), mode);
-            human.emit("running", &format!("Starting {mode:?} task..."));
+            let mut human =
+                TauriHuman::new(app.clone(), mode, pending_approval, next_approval_token);
+            human.emit("running", &format!("Starting {mode:?} task..."), false);
 
             let mut planner =
                 match MultiProviderPlanner::new(connector, primary_target, backup_target) {
                     Ok(p) => p,
                     Err(e) => {
                         human.active_step = "Planner runtime failed".into();
-                        human.emit("failed", &e.to_string());
+                        human.emit("failed", &e.to_string(), false);
                         return;
                     }
                 };
@@ -487,24 +729,25 @@ fn start_task(
                 &mut planner,
                 &mut human,
                 &cfg,
-                &cancel,
+                global_safety().cancel_flag(),
             );
             backend.hide_overlay();
 
             match result {
                 TaskResult::Done(summary) => {
-                    human.emit("done", &summary);
+                    human.emit("done", &summary, false);
                 }
                 TaskResult::Stopped(reason) => {
-                    human.emit("stopped", &reason);
+                    human.emit("stopped", &reason, false);
                 }
                 TaskResult::Failed(reason) => {
-                    human.emit("failed", &reason);
+                    human.emit("failed", &reason, false);
                 }
             }
         });
 
     if let Err(err) = spawn_res {
+        global_safety().finish_task();
         state.task_running.store(false, Ordering::SeqCst);
         return Err(format!("failed to start task thread: {err}"));
     }
@@ -513,8 +756,101 @@ fn start_task(
 }
 
 #[tauri::command]
-fn stop_task(state: State<'_, AppState>) {
-    state.task_cancel.store(true, Ordering::SeqCst);
+fn stop_task() {
+    global_safety().request_cancel(monotonic_ms());
+}
+
+#[tauri::command]
+fn resume_task() {
+    global_safety().resume();
+}
+
+#[tauri::command]
+fn get_pending_approval(state: State<'_, AppState>) -> Result<Option<ApprovalPayload>, String> {
+    let slot = state
+        .pending_approval
+        .lock()
+        .map_err(|_| "approval state lock poisoned".to_string())?;
+    Ok(slot.as_ref().map(|p| p.payload.clone()))
+}
+
+#[tauri::command]
+fn submit_approval(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    token: u64,
+    approved: bool,
+    button_rect: Option<ButtonRectDto>,
+) -> Result<String, String> {
+    if !approved {
+        let tx = {
+            let slot = state
+                .pending_approval
+                .lock()
+                .map_err(|_| "approval state lock poisoned".to_string())?;
+            match slot.as_ref() {
+                Some(p) if p.payload.token == token => Some(p.tx.clone()),
+                _ => None,
+            }
+        };
+        if let Some(sender) = tx {
+            let _ = sender.try_send(false);
+        }
+        return Ok("declined".into());
+    }
+
+    // Verify token matches an active approval before inspecting mouse hook state.
+    let active_tx = {
+        let slot = state
+            .pending_approval
+            .lock()
+            .map_err(|_| "approval state lock poisoned".to_string())?;
+        match slot.as_ref() {
+            Some(p) if p.payload.token == token => p.tx.clone(),
+            _ => return Err("No matching approval request is active.".into()),
+        }
+    };
+
+    #[cfg(windows)]
+    let verdict = {
+        let Some(win) = app.get_webview_window(APPROVAL_CARD_LABEL) else {
+            return Err("Approval card window is not open.".into());
+        };
+        let screen_rect = match compute_approve_button_screen_rect(&win, button_rect.as_ref()) {
+            Ok(r) => r,
+            Err(err) => {
+                let msg = format!("Rejected invalid Approve click bounds: {err}");
+                eprintln!("[0VR1D3] {msg}");
+                let _ = app.emit(APPROVAL_WARNING_EVENT, msg.clone());
+                return Err(msg);
+            }
+        };
+        global_safety().verify_physical_click(
+            &screen_rect,
+            monotonic_ms(),
+            PHYSICAL_CLICK_WINDOW_MS,
+        )
+    };
+    #[cfg(not(windows))]
+    let verdict = {
+        let _ = (&app, &button_rect, PHYSICAL_CLICK_WINDOW_MS);
+        PhysicalClickVerdict::NoPhysicalClick
+    };
+
+    match verdict {
+        PhysicalClickVerdict::Accepted { .. } => {
+            let _ = active_tx.try_send(true);
+            Ok("accepted".into())
+        }
+        reason => {
+            let msg = format!(
+                "Ignored non-physical or invalid Approve click ({reason:?}). Use a real mouse click on Approve."
+            );
+            eprintln!("[0VR1D3] {msg}");
+            let _ = app.emit(APPROVAL_WARNING_EVENT, msg.clone());
+            Err(msg)
+        }
+    }
 }
 
 fn ensure_command_bar(app: &AppHandle) -> Result<(), String> {
@@ -721,6 +1057,9 @@ pub fn run() {
             send_typed_chat,
             start_task,
             stop_task,
+            resume_task,
+            get_pending_approval,
+            submit_approval,
             open_command_bar,
             toggle_command_bar,
             close_command_bar,

@@ -1,13 +1,15 @@
 //! Wire-format backends for Gemini REST v1beta and OpenAI-compatible APIs (Groq, NIM, OpenRouter).
 
-use crate::prompt::{gemini_tools_json, openai_tools_json};
+use crate::prompt::{gemini_tools_json_for_mode, openai_tools_json_for_mode};
 use crate::types::{scrub_secret, ApiKey, ConnectorError, ModelInfo, Provider, ToolCall};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
+use exec_core::types::Mode;
 use reqwest::{Client, StatusCode};
 use serde_json::{json, Value};
 use std::future::Future;
 use std::pin::Pin;
+use std::time::Duration;
 
 pub(crate) type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -21,8 +23,10 @@ pub(crate) struct ToolTurnResponse {
 pub(crate) struct ToolRequest<'a> {
     pub system: &'a str,
     pub user_text: &'a str,
+    pub mode: Mode,
     pub image_png: Option<&'a [u8]>,
     pub reminder: Option<&'a str>,
+    pub timeout: Duration,
 }
 
 /// Wire-format abstraction cleanly separating Gemini REST from OpenAI-compatible endpoints.
@@ -530,7 +534,7 @@ impl ProviderBackend for GeminiBackend {
                 });
             }
             apply_gemini_generation_config(&mut payload, &model_id);
-            let val = post_gemini(client, &url, api_key, &payload).await?;
+            let val = post_gemini(client, &url, api_key, &payload, None).await?;
             let text = extract_gemini_text(&val).ok_or_else(|| {
                 ConnectorError::BadResponse("Gemini response contained no text output".into())
             })?;
@@ -569,7 +573,7 @@ impl ProviderBackend for GeminiBackend {
                     "role": "user",
                     "parts": parts
                 }],
-                "tools": gemini_tools_json(),
+                "tools": gemini_tools_json_for_mode(req.mode),
                 "toolConfig": {
                     "functionCallingConfig": {
                         "mode": "ANY"
@@ -577,7 +581,7 @@ impl ProviderBackend for GeminiBackend {
                 }
             });
             apply_gemini_generation_config(&mut payload, &model_id);
-            let val = post_gemini(client, &url, api_key, &payload).await?;
+            let val = post_gemini(client, &url, api_key, &payload, Some(req.timeout)).await?;
             let mut tool_calls = Vec::new();
             if let Some(resp_parts) = val
                 .get("candidates")
@@ -615,13 +619,18 @@ async fn post_gemini_once(
     url: &str,
     api_key: &ApiKey,
     payload: &Value,
+    timeout: Option<Duration>,
 ) -> Result<Value, ConnectorError> {
     let (status, retry_after, body) = send_with_stale_retry(
         || {
-            client
+            let mut req = client
                 .post(url)
                 .header("x-goog-api-key", api_key.expose())
-                .json(payload)
+                .json(payload);
+            if let Some(t) = timeout {
+                req = req.timeout(t);
+            }
+            req
         },
         api_key,
     )
@@ -644,8 +653,9 @@ async fn post_gemini(
     url: &str,
     api_key: &ApiKey,
     payload: &Value,
+    timeout: Option<Duration>,
 ) -> Result<Value, ConnectorError> {
-    match post_gemini_once(client, url, api_key, payload).await {
+    match post_gemini_once(client, url, api_key, payload, timeout).await {
         Ok(val) => Ok(val),
         Err(err) if is_thinking_config_400(&err) => {
             let mut fallback = payload.clone();
@@ -655,7 +665,7 @@ async fn post_gemini(
             {
                 cfg.remove("thinkingConfig");
             }
-            post_gemini_once(client, url, api_key, &fallback).await
+            post_gemini_once(client, url, api_key, &fallback, timeout).await
         }
         Err(err) => Err(err),
     }
@@ -769,7 +779,7 @@ impl ProviderBackend for OpenAiCompatBackend {
                 "model": model,
                 "messages": messages
             });
-            let val = post_openai(client, self.provider, &url, api_key, &payload).await?;
+            let val = post_openai(client, self.provider, &url, api_key, &payload, None).await?;
             let text = val
                 .get("choices")
                 .and_then(Value::as_array)
@@ -816,11 +826,19 @@ impl ProviderBackend for OpenAiCompatBackend {
             let payload = json!({
                 "model": model,
                 "messages": messages,
-                "tools": openai_tools_json(),
+                "tools": openai_tools_json_for_mode(req.mode),
                 "tool_choice": "required",
                 "parallel_tool_calls": false
             });
-            let val = post_openai(client, self.provider, &url, api_key, &payload).await?;
+            let val = post_openai(
+                client,
+                self.provider,
+                &url,
+                api_key,
+                &payload,
+                Some(req.timeout),
+            )
+            .await?;
             let message = val
                 .get("choices")
                 .and_then(Value::as_array)
@@ -875,9 +893,16 @@ async fn post_openai(
     url: &str,
     api_key: &ApiKey,
     payload: &Value,
+    timeout: Option<Duration>,
 ) -> Result<Value, ConnectorError> {
     let (status, retry_after, body) = send_with_stale_retry(
-        || client.post(url).bearer_auth(api_key.expose()).json(payload),
+        || {
+            let mut req = client.post(url).bearer_auth(api_key.expose()).json(payload);
+            if let Some(t) = timeout {
+                req = req.timeout(t);
+            }
+            req
+        },
         api_key,
     )
     .await?;

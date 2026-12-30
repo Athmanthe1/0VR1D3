@@ -1342,3 +1342,184 @@ fn multi_provider_planner_falls_back_on_primary_network_failure() {
         }
     );
 }
+
+#[test]
+fn mode_filtered_tool_schemas_guide_excludes_mutating_tools() {
+    use crate::prompt::{
+        gemini_tools_json_for_mode, openai_tools_json_for_mode, tool_specs_for_mode,
+    };
+
+    let guide_names: Vec<&str> = tool_specs_for_mode(Mode::Guide)
+        .into_iter()
+        .map(|s| s.name)
+        .collect();
+    assert_eq!(
+        guide_names,
+        vec![
+            "list_windows",
+            "wait_for",
+            "screenshot",
+            "point_at",
+            "ask_user",
+            "finish"
+        ]
+    );
+    for forbidden in ["click", "set_text", "press_keys", "scroll", "click_point"] {
+        assert!(!guide_names.contains(&forbidden));
+    }
+
+    let oa = openai_tools_json_for_mode(Mode::Guide);
+    let oa_names: Vec<&str> = oa
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["function"]["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(oa_names, guide_names);
+
+    let gm = gemini_tools_json_for_mode(Mode::Guide);
+    let gm_names: Vec<&str> = gm[0]["functionDeclarations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(gm_names, guide_names);
+
+    // Background allows set_text/scroll/click but excludes press_keys/click_point.
+    let bg_names: Vec<&str> = tool_specs_for_mode(Mode::Background)
+        .into_iter()
+        .map(|s| s.name)
+        .collect();
+    assert!(bg_names.contains(&"click"));
+    assert!(bg_names.contains(&"set_text"));
+    assert!(!bg_names.contains(&"press_keys"));
+    assert!(!bg_names.contains(&"click_point"));
+
+    // Guide prompt explicitly reminds model it can only point.
+    let screen = sample_screen();
+    let turn = Turn {
+        goal: "write hello in notepad",
+        mode: Mode::Guide,
+        outline: &[],
+        log: &[],
+        screen: &screen,
+        image: None,
+    };
+    let msg = format_user_message(&turn, max_user_message_chars(false));
+    assert!(msg.contains("MODE: Guide"));
+    assert!(msg.contains("only point with point_at"));
+}
+
+#[test]
+fn multi_provider_planner_fast_fail_timeout_and_attempt_summary() {
+    use crate::connector::{PRIMARY_TIMEOUT_WITH_BACKUP, SINGLE_PROVIDER_TIMEOUT};
+    use std::time::Duration;
+
+    // Verify configured default timeouts: 15s with backup, 30s single-provider.
+    let dummy_conn = connector_for(&[]);
+    let p_single = MultiProviderPlanner::new(
+        dummy_conn.clone(),
+        ProviderTarget::new(Provider::Gemini, "gemini-4-helium", ApiKey::new("k1")),
+        None,
+    )
+    .expect("single planner");
+    assert_eq!(p_single.primary_timeout(), Duration::from_secs(30));
+    assert_eq!(p_single.primary_timeout(), SINGLE_PROVIDER_TIMEOUT);
+
+    let p_with_backup = MultiProviderPlanner::new(
+        dummy_conn,
+        ProviderTarget::new(Provider::Gemini, "gemini-4-helium", ApiKey::new("k1")),
+        Some(ProviderTarget::new(
+            Provider::Groq,
+            "llama-3.3-70b-versatile",
+            ApiKey::new("k2"),
+        )),
+    )
+    .expect("backup planner");
+    assert_eq!(p_with_backup.primary_timeout(), Duration::from_secs(15));
+    assert_eq!(p_with_backup.primary_timeout(), PRIMARY_TIMEOUT_WITH_BACKUP);
+    assert_eq!(p_with_backup.backup_timeout(), SINGLE_PROVIDER_TIMEOUT);
+
+    // Simulate a stalled primary server that sleeps longer than the per-attempt timeout.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind slow server");
+    let slow_addr = listener.local_addr().unwrap();
+    let slow_handle = thread::spawn(move || {
+        if let Ok((_stream, _)) = listener.accept() {
+            thread::sleep(Duration::from_millis(600));
+        }
+    });
+
+    let srv_groq = MockServer::start(vec![MockResponse::json(
+        200,
+        "OK",
+        json!({
+            "choices": [{
+                "message": {
+                    "tool_calls": [{ "function": { "name": "point_at", "arguments": "{\"element\":1,\"label\":\"Type hello\"}" } }]
+                }
+            }]
+        }),
+    )]);
+
+    let conn = connector_for(&[
+        (Provider::Gemini, format!("http://{slow_addr}")),
+        (Provider::Groq, srv_groq.base_url.clone()),
+    ]);
+    let mut planner = MultiProviderPlanner::with_timeouts(
+        conn,
+        ProviderTarget::new(Provider::Gemini, "gemini-4-helium", ApiKey::new("k1")),
+        Some(ProviderTarget::new(
+            Provider::Groq,
+            "llama-3.3-70b-versatile",
+            ApiKey::new("k2"),
+        )),
+        Duration::from_millis(150),
+        Duration::from_secs(5),
+    )
+    .expect("timeout planner");
+
+    let screen = sample_screen();
+    let turn = Turn {
+        goal: "write hello in notepad",
+        mode: Mode::Guide,
+        outline: &[],
+        log: &[],
+        screen: &screen,
+        image: None,
+    };
+    let action = planner.next_action(&turn).expect("timeout fallback ok");
+    assert_eq!(
+        action,
+        Action::PointAt {
+            element: 1,
+            label: "Type hello".into()
+        }
+    );
+
+    let summary = planner.last_attempt_summary().expect("attempt summary");
+    assert!(
+        summary.contains("gemini/gemini-4-helium timeout"),
+        "unexpected summary: {summary}"
+    );
+    assert!(
+        summary.contains("-> groq/llama-3.3-70b-versatile ok"),
+        "unexpected summary: {summary}"
+    );
+
+    // Ensure the backup request only exposed Guide-mode tools.
+    let reqs = srv_groq.take_requests();
+    assert_eq!(reqs.len(), 1);
+    let body: Value = serde_json::from_str(&reqs[0].body).unwrap();
+    let sent_tools: Vec<&str> = body["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["function"]["name"].as_str().unwrap())
+        .collect();
+    assert!(!sent_tools.contains(&"click"));
+    assert!(!sent_tools.contains(&"set_text"));
+    assert!(sent_tools.contains(&"point_at"));
+
+    let _ = slow_handle.join();
+}

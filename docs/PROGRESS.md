@@ -245,3 +245,52 @@
   - `ovr1d3` / `ovr1d3_lib` / doc-tests: `0 passed; 0 failed`
 - `npx tsc --noEmit`: **PASS** (0 errors)
 - `npm run build`: **PASS** (`vite build` succeeded in 246ms; `dist/assets/index-BtTT1oPW.js 355.91 kB`)
+
+---
+
+## Step 5 — Low-Latency Phase 0, Win32 Hooks, Stop/Pause & Physical Approval Card (Spec M3)
+**Status:** PASS on Linux host (`54/54` workspace tests, `rust-review` findings fixed, clippy/fmt/tsc/build green). Windows MSVC CI build and physical M3 hardware tests (`Esc ×2`, pause/resume, synthetic click rejection) pending push & Windows run.
+
+### Completed
+- **Phase 0 (Kill 1.5-minute latency & update `docs/REFERENCES.md`):**
+  - **Mode-filtered tool schemas (`crates/planner/src/prompt.rs`, `providers.rs`):** Added `tool_specs_for_mode`, `openai_tools_json_for_mode`, and `gemini_tools_json_for_mode` backed directly by `exec_core::policy::mode_allows`. In `Guide` mode only `list_windows`, `wait_for`, `screenshot`, `point_at`, `ask_user`, and `finish` are sent, with an explicit prompt line stating `Guide` mode can only point (`point_at`).
+  - **Fast-fail timeouts & attempt telemetry (`crates/planner/src/connector.rs`, `crates/exec-core/src/engine.rs`, `src-tauri/src/lib.rs`, `src/components/CommandBarWindow.tsx`):** Replaced 90s client wait with per-request `.timeout(...)` using **15s** primary timeout when a backup provider is configured and **30s** single-provider (or final backup) timeout. Added `Planner::last_attempt_summary` / `StepMetrics.attempt_summary` logging exact per-attempt `provider/model status ms` (e.g. `gemini/gemini-4-helium timeout 15004ms -> groq/llama-3.3-70b-versatile ok 620ms`) to stderr and the Command Bar timing pill.
+  - **UIA batch caching (`crates/windows-backend/src/uia_worker.rs`, `Cargo.toml`):** Added `Win32_System_Variant`, `Win32_System_SystemInformation`, and `Win32_UI_Input_KeyboardAndMouse` features (verified against `windows-0.101.0` crate source). Upgraded `observe_on_mta_thread` to use `IUIAutomationCacheRequest` (`Name`, `ControlType`, `BoundingRectangle`, `IsEnabled`, `IsPassword`, `IsOffscreen`, `RuntimeId`, `Value`, plus `UIA_ValuePatternId`) with `BuildUpdatedCache` and `FindAllBuildCache(TreeScope_Children, ...)` to cut cross-process COM RPC calls. Password fields fail closed when `is_password` is true or unknown.
+  - **References (`docs/REFERENCES.md`):** Appended Microsoft Learn `IUIAutomationCacheRequest`, `arXiv:2605.29397`, `arXiv:2607.28399`, `arXiv:2605.26546`, and `arXiv:2612.26032`.
+- **Phase 1 (Dedicated Win32 Hooks, Stop & Pause — `crates/windows-backend`):**
+  - `safety_state.rs` (cross-platform lock-free `SafetyState`): shared `OVR1D3_EXTRA_INFO` constant, `is_physical_keyboard_event` / `is_physical_mouse_event`, SeqLock-protected tear-free `AtomicMouseSample`, double-`Esc` (`<= 500 ms`) kill switch, rebindable stop hotkey VK code, `Drive`-mode pause on physical input (clearing only on Resume or new task), sticky `cancel` cleared only on `start_new_task`, single-`Esc` decline during active approval without killing the task, and `verify_physical_click` enforcing freshness (`<= 500 ms`), bounds containment, no newer/same-ms synthetic click, and atomic single-use consumption.
+  - `hooks.rs` (`#[cfg(windows)]`): dedicated `WH_KEYBOARD_LL` + `WH_MOUSE_LL` message-pump thread (`PeekMessageW`/`GetMessageW`/`PostThreadMessageW(WM_QUIT)`), lock-free/alloc-free callbacks always returning `CallNextHookEx` (never swallowing `Esc`). Clean no-op handle on non-Windows hosts (`start_input_hooks()`).
+- **Phase 2 (Lazy `ApprovalCardWindow` & `Human` wiring — `src-tauri` + `src/`):**
+  - Added `src/components/ApprovalCardWindow.tsx` (matte `#161619`, `420px` wide, `3px #FF7A45` 60s countdown bar, `HIGH RISK` `#E11D48` pill, `#0F0F11` Action/Target/Reason inset, `Cancel (Esc)`, `Approve Action` never auto-focused with `Enter`/`Space` disabled and `detail === 0` UI guard).
+  - Wired `TauriHuman::approve` (async lazy window creation, `WDA_EXCLUDEFROMCAPTURE`, 60s Rust-enforced auto-decline, physical-only verification against `GetWindowRect` + clamped button rect, keeps waiting and emits warning on rejected synthetic/stale click) and `TauriHuman::wait_while_paused`.
+  - Added `resume_task`, `get_pending_approval`, `submit_approval` commands, updated `CommandBarWindow` with **Resume** + **Stop** controls and `attempt_summary` timing pill, and added `"ApprovalCardWindow"` to `src-tauri/capabilities/default.json`.
+  - **Hard Safety Rule respected:** Zero `SendInput` input wired in production `perform()` / `WindowsBackend`. The only `SendInput` code in Step 5 is inside `examples/m3_hook_test.rs`.
+- **Phase 3 (Test Apps & CI Artifact):**
+  - Added `crates/windows-backend/examples/safety_test_app.rs` (text box, `ES_PASSWORD` box, `Send` and `Delete` buttons with timestamped action log, reusable for M4/M8).
+  - Added `crates/windows-backend/examples/m3_hook_test.rs` (`Esc ×2` stop latency test, `Drive` pause/resume test, synthetic `SendInput` click rejection vs real physical click acceptance).
+  - Updated `.github/workflows/ci.yml` (`windows-build`) to upload `safety_test_app.exe` and `m3_hook_test.exe` in `ovr1d3-windows-x86_64`.
+
+### `rust-review` Security Audit Summary
+Ran Trail of Bits `rust-review` Phase A scans + manual deep audit across `crates/windows-backend`, `crates/exec-core`, and `src-tauri/src` (clusters: `unsafe-boundary`, `concurrency-data-race`, `input-os-safety`). Findings fixed before commit:
+1. **[HIGH — Logic/Race] Same-millisecond synthetic click window (`safety_state.rs`):** Changed `last_synth > click_ms` to `>=` so a synthetic click sharing the same `GetTickCount64` millisecond cannot bypass rejection.
+2. **[HIGH — Concurrency] Non-atomic click consumption (`safety_state.rs`):** Replaced check-then-store on `last_consumed_click_plus_one` with a `compare_exchange_weak` loop so concurrent `submit_approval` calls can never double-consume one physical click.
+3. **[MEDIUM — Unsafe FFI] `VARIANT` `VT_BYREF` confusion risk (`uia_worker.rs`):** Tightened `cached_runtime_id_key` from bitmask checks to exact equality `vt.0 == (VT_ARRAY.0 | VT_I4.0)` and added checked bounds arithmetic (`checked_sub`/`checked_add`, max 64 elements) in `key_from_safearray`.
+4. **[MEDIUM — Safety/Privacy] Password status fail-closed (`uia_worker.rs`):** When both `CachedIsPassword()` and `CurrentIsPassword()` fail, value reads are now skipped (`password_unknown`).
+5. **[MEDIUM — Validation/Observability] Empty/invalid approval bounds (`src-tauri/src/lib.rs`):** Added explicit `win_rect.w > 0 && win_rect.h > 0` check and emitted `ovr1d3://approval-warning` on tampered/invalid `button_rect`.
+6. **[MEDIUM — `SAFETYDOC`] Hook callback contracts (`hooks.rs`, `uia_worker.rs`):** Added explicit `// SAFETY:` comments documenting pointer validity, `SAFEARRAY` ownership, and panic-free invariants.
+7. **Also caught by unit test:** Fixed `classify_attempt_error` in `crates/planner/src/connector.rs` to parse bracket tag lists (`[timeout,request]`) instead of matching only literal `"[timeout]"`.
+
+### Verification Summary (Linux Host — Fedora 45)
+- `cargo fmt --all -- --check`: **PASS** (exit 0)
+- `cargo clippy --workspace --all-targets -- -D warnings`: **PASS** (0 warnings)
+- `cargo test --workspace`: **PASS** (**54 passed; 0 failed**)
+  - `exec-core`: `14 passed; 0 failed; 0 ignored`
+  - `planner`: `21 passed; 0 failed; 0 ignored` (new: `mode_filtered_tool_schemas_guide_excludes_mutating_tools`, `multi_provider_planner_fast_fail_timeout_and_attempt_summary`)
+  - `windows-backend`: `19 passed; 0 failed; 0 ignored` (new: 7 `safety_state` unit tests covering `Esc ×2`, timestamp 0, Drive pause/resume, rebindable stop key, injected/`OVR1D3_EXTRA_INFO` flags, physical approval gate incl. same-ms/stale/consumed/outside, single-Esc decline)
+  - `ovr1d3` / `ovr1d3_lib` / doc-tests: `0 passed; 0 failed`
+- `npx tsc --noEmit`: **PASS** (0 errors)
+- `npm run build`: **PASS** (`vite build` succeeded in 211ms; `dist/assets/index-BUI2HfCO.js 361.76 kB`)
+
+### Open Issues / Next Milestone
+- Windows MSVC compilation and physical hardware testing of `m3_hook_test.exe`, `safety_test_app.exe`, and `ovr1d3.exe` (plus confirming latency drop from ~1.5 min on `Guide` tasks) await push + CI artifact run on Windows.
+- Next milestone after Step 5 passes physically on Windows: **Step 6** — UIA Actions (`Background`), `SendInput` (`Drive`), and WGC (`screenshot`/`click_point`) (Spec M4–M6).

@@ -31,9 +31,10 @@ export interface StepMetrics {
   observe_ms: number;
   llm_ms: number;
   total_ms: number;
+  attempt_summary?: string | null;
 }
 
-/** Live status event emitted during `DryRun` and `Guide` tasks. */
+/** Live status event emitted during task execution. */
 export interface TaskUpdate {
   status: "running" | "done" | "stopped" | "failed";
   mode: Mode;
@@ -41,6 +42,25 @@ export interface TaskUpdate {
   active_step: string;
   summary: string;
   metrics: StepMetrics | null;
+  paused?: boolean;
+}
+
+/** Details rendered inside the lazy `ApprovalCardWindow`. */
+export interface ApprovalPayload {
+  token: number;
+  action: string;
+  target: string;
+  reason: string;
+  timeout_secs: number;
+}
+
+/** Logical bounding rect of the Approve button inside `ApprovalCardWindow`. */
+export interface ButtonRectDto {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  device_pixel_ratio: number;
 }
 
 export const MODE_OPTIONS: ReadonlyArray<{
@@ -99,6 +119,15 @@ export const ipc = {
   startTask: (goal: string, mode: Mode) =>
     invoke<void>("start_task", { goal, mode }),
   stopTask: () => invoke<void>("stop_task"),
+  resumeTask: () => invoke<void>("resume_task"),
+
+  getPendingApproval: () =>
+    invoke<ApprovalPayload | null>("get_pending_approval"),
+  submitApproval: (
+    token: number,
+    approved: boolean,
+    buttonRect: ButtonRectDto | null,
+  ) => invoke<string>("submit_approval", { token, approved, buttonRect }),
 
   openCommandBar: () => invoke<void>("open_command_bar"),
   toggleCommandBar: () => invoke<void>("toggle_command_bar"),
@@ -112,4 +141,6 @@ export const ipc = {
     listen<AppConfigSnapshot>("ovr1d3://state", (event) => cb(event.payload)),
   onTaskUpdate: (cb: (update: TaskUpdate) => void): Promise<UnlistenFn> =>
     listen<TaskUpdate>("ovr1d3://task", (event) => cb(event.payload)),
+  onApprovalWarning: (cb: (msg: string) => void): Promise<UnlistenFn> =>
+    listen<string>("ovr1d3://approval-warning", (event) => cb(event.payload)),
 };

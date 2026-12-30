@@ -32,15 +32,21 @@ pub trait Planner {
         Vec::new()
     }
     fn next_action(&mut self, turn: &Turn) -> Result<Action, String>;
+    /// Optional per-attempt telemetry summary for the most recent `next_action` call.
+    fn last_attempt_summary(&self) -> Option<String> {
+        None
+    }
 }
 
 /// Per-step latency telemetry emitted to the UI without affecting safety checks.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StepMetrics {
     pub step: usize,
     pub observe_ms: u64,
     pub llm_ms: u64,
     pub total_ms: u64,
+    #[serde(default)]
+    pub attempt_summary: Option<String>,
 }
 
 /// User side. Approval must come from a physical mouse click on Approve.
@@ -195,11 +201,13 @@ pub fn run(
             Err(e) => return TaskResult::Failed(format!("model: {e}")),
         };
         let llm_ms = llm_start.elapsed().as_millis() as u64;
+        let attempt_summary = planner.last_attempt_summary();
         human.on_step_metrics(StepMetrics {
             step: step_idx + 1,
             observe_ms,
             llm_ms,
             total_ms: step_start.elapsed().as_millis() as u64,
+            attempt_summary,
         });
         if stopped() {
             return by_user();

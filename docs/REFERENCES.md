@@ -33,3 +33,16 @@ Papers, repositories, and official documentation informing 0VR1D3's architecture
   - Reference desktop agent architecture; any reused code must retain its MIT copyright notice. *(Never copy code from unlicensed repositories such as `BUADive`.)*
 - **Tauri v2 `WebviewWindowBuilder` Documentation** ([`docs.rs/tauri/latest/tauri/webview/struct.WebviewWindowBuilder.html`](https://docs.rs/tauri/latest/tauri/webview/struct.WebviewWindowBuilder.html))
   - Documents the Windows WebView2 deadlock when calling `WebviewWindowBuilder::build()` inside synchronous commands or main-thread event handlers; fixed by using `async fn` commands and `tauri::async_runtime::spawn` for tray events.
+
+## 2026 Latency, Caching & UIA References (Step 5 Phase 0)
+
+- **Microsoft Learn — `IUIAutomationCacheRequest` & UIA Caching** ([`learn.microsoft.com/en-us/windows/win32/winauto/uiauto-cachingforclients`](https://learn.microsoft.com/en-us/windows/win32/winauto/uiauto-cachingforclients))
+  - Batch-fetches `Name`, `ControlType`, `BoundingRectangle`, `IsEnabled`, `IsPassword`, `IsOffscreen`, `RuntimeId`, and `Value` pattern properties via `CreateCacheRequest` + `FindAllBuildCache` / `BuildUpdatedCache` to minimize cross-process COM RPC round-trips in `observe()`.
+- **Observation Reduction for GUI Agents** (arXiv:2605.29397)
+  - Supports pruning redundant accessibility-tree payloads and filtering tool schemas to the active execution mode so agents avoid wasted LLM round-trips and excess context tokens.
+- **Anticipatory Action-Trees / AgenticCache** (arXiv:2607.28399)
+  - Predictive caching and action-tree pre-resolution concepts informing future latency reduction beyond Step 5.
+- **MobileExplorer** (arXiv:2605.26546)
+  - Efficient UI exploration and minimal-step grounding strategies motivating mode-aware tool exposure and faster observation cycles.
+- **BlinkAgent** (arXiv:2612.26032)
+  - Low-latency desktop/GUI agent execution design reinforcing tight per-attempt timeouts, transparent timing telemetry, and fast fallback to low-latency backup providers.

@@ -42,6 +42,39 @@ pub fn set_window_exclude_from_capture(hwnd: isize) -> Result<(), String> {
     }
 }
 
+/// Read a window's physical-pixel screen bounds (`GetWindowRect`) on Windows.
+pub fn get_window_rect(hwnd: isize) -> Result<Rect, String> {
+    #[cfg(windows)]
+    {
+        crate::uia_worker::get_window_rect(hwnd)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = hwnd;
+        Err("get_window_rect is only supported on Windows".into())
+    }
+}
+
+/// Handle owning the low-level input hook thread (no-op on non-Windows hosts).
+pub struct InputHookHandle {
+    #[cfg(windows)]
+    _guard: crate::hooks::InputHookGuard,
+}
+
+/// Install `WH_KEYBOARD_LL` and `WH_MOUSE_LL` hooks on a dedicated Win32 thread.
+/// On non-Windows hosts this returns a harmless no-op handle so builds stay uniform.
+pub fn start_input_hooks() -> Result<InputHookHandle, String> {
+    #[cfg(windows)]
+    {
+        let guard = crate::hooks::InputHookGuard::start()?;
+        Ok(InputHookHandle { _guard: guard })
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(InputHookHandle {})
+    }
+}
+
 /// Enumerate visible top-level windows (empty on non-Windows hosts).
 pub fn list_desktop_windows() -> Result<Vec<WindowInfo>, String> {
     #[cfg(windows)]

@@ -2,7 +2,7 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
   "description": "Default capabilities for 0VR1D3 windows",
-  "windows": ["OrbWindow", "CommandBarWindow", "SettingsWindow"],
+  "windows": ["OrbWindow", "CommandBarWindow", "SettingsWindow", "ApprovalCardWindow"],
   "permissions": [
     "core:default",
     "core:window:allow-start-dragging"

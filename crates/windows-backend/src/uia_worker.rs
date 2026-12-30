@@ -36,20 +36,24 @@ use windows::Win32::System::Threading::{
     GetCurrentProcessId, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW,
     PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
+use windows::Win32::System::Variant::{VT_ARRAY, VT_I4};
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationTreeWalker,
-    IUIAutomationValuePattern, UIA_ValuePatternId,
+    CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationCondition,
+    IUIAutomationElement, IUIAutomationValuePattern, TreeScope_Children, TreeScope_Element,
+    UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId, UIA_IsEnabledPropertyId,
+    UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId, UIA_NamePropertyId,
+    UIA_RuntimeIdPropertyId, UIA_ValuePatternId, UIA_ValueValuePropertyId,
 };
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, EnumWindows, GetAncestor, GetClassNameW, GetForegroundWindow,
-    GetSystemMetrics, GetWindow, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW,
-    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, SetForegroundWindow,
-    SetWindowDisplayAffinity, ShowWindow, GA_ROOT, GWL_EXSTYLE, GW_OWNER, SM_CXVIRTUALSCREEN,
-    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_RESTORE, WDA_EXCLUDEFROMCAPTURE,
-    WS_EX_TOOLWINDOW,
+    GetSystemMetrics, GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW,
+    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
+    SetForegroundWindow, SetWindowDisplayAffinity, ShowWindow, GA_ROOT, GWL_EXSTYLE, GW_OWNER,
+    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_RESTORE,
+    WDA_EXCLUDEFROMCAPTURE, WS_EX_TOOLWINDOW,
 };
 
 use crate::model::VirtualDesktop;
@@ -72,6 +76,17 @@ pub fn set_window_exclude_from_capture(hwnd_raw: isize) -> Result<(), String> {
     let hwnd = HWND(hwnd_raw as *mut c_void);
     unsafe { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) }
         .map_err(|e| format!("SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE) failed: {e}"))
+}
+
+/// Read a window's exact physical-pixel screen rectangle via `GetWindowRect`.
+pub fn get_window_rect(hwnd_raw: isize) -> Result<Rect, String> {
+    if hwnd_raw == 0 {
+        return Err("cannot read rect of null HWND".into());
+    }
+    let hwnd = HWND(hwnd_raw as *mut c_void);
+    let mut r = RECT::default();
+    unsafe { GetWindowRect(hwnd, &mut r) }.map_err(|e| format!("GetWindowRect failed: {e}"))?;
+    Ok(rect_from_win32(r))
 }
 
 /// Query the physical virtual-desktop bounds (left/top may be negative on multi-monitor setups).
@@ -463,29 +478,33 @@ pub fn focus_hwnd(hwnd_raw: isize) -> Result<(), String> {
     Ok(())
 }
 
-/// Build a dotted runtime ID key string from a UIA element's `GetRuntimeId` SAFEARRAY.
-fn runtime_id_key(el: &IUIAutomationElement, fallback_idx: u32) -> String {
-    let sa = match unsafe { el.GetRuntimeId() } {
-        Ok(ptr) if !ptr.is_null() => ptr,
-        _ => return format!("noid-{fallback_idx}"),
-    };
-    let _guard = SafeArrayGuard(sa);
-
+/// Extract a dotted runtime ID key string from a `SAFEARRAY` of `i32` without taking ownership.
+fn key_from_safearray(sa: *mut SAFEARRAY) -> Option<String> {
+    if sa.is_null() {
+        return None;
+    }
+    // SAFETY: `sa` is non-null and owned by the caller or `VARIANT` for the duration of this call.
     let (Ok(lbound), Ok(ubound)) = (unsafe { SafeArrayGetLBound(sa, 1) }, unsafe {
         SafeArrayGetUBound(sa, 1)
     }) else {
-        return format!("noid-{fallback_idx}");
+        return None;
     };
-    if ubound < lbound {
-        return format!("noid-{fallback_idx}");
+    let span = ubound.checked_sub(lbound)?;
+    if span < 0 {
+        return None;
+    }
+    let count = (span as usize).checked_add(1)?;
+    if count > 64 {
+        return None;
     }
 
     let mut data_ptr: *mut c_void = std::ptr::null_mut();
+    // SAFETY: Locking the SAFEARRAY data pointer before creating a read-only slice; unaccessed below.
     if unsafe { SafeArrayAccessData(sa, &mut data_ptr) }.is_err() || data_ptr.is_null() {
-        return format!("noid-{fallback_idx}");
+        return None;
     }
 
-    let count = (ubound - lbound + 1) as usize;
+    // SAFETY: Caller guarantees element type is `VT_I4` (`i32`) and `count` matches bounds.
     let slice = unsafe { std::slice::from_raw_parts(data_ptr.cast::<i32>(), count) };
     let key = slice
         .iter()
@@ -493,17 +512,54 @@ fn runtime_id_key(el: &IUIAutomationElement, fallback_idx: u32) -> String {
         .collect::<Vec<_>>()
         .join(".");
 
+    // SAFETY: Matches the successful `SafeArrayAccessData` call above.
     unsafe {
         let _ = SafeArrayUnaccessData(sa);
     }
     if key.is_empty() {
-        format!("noid-{fallback_idx}")
+        None
     } else {
-        key
+        Some(key)
     }
 }
 
-fn read_value_pattern(el: &IUIAutomationElement) -> Option<String> {
+/// Build a dotted runtime ID key from the pre-fetched UIA cache, falling back to a live RPC
+/// only when a quirky provider omits `UIA_RuntimeIdPropertyId` from its cache.
+fn cached_runtime_id_key(el: &IUIAutomationElement, fallback_idx: u32) -> String {
+    if let Ok(var) = unsafe { el.GetCachedPropertyValue(UIA_RuntimeIdPropertyId) } {
+        // SAFETY: Require exact `VT_ARRAY | VT_I4` (explicitly rejecting `VT_BYREF` or other flags)
+        // so `parray` is guaranteed to be the active union field holding a `*mut SAFEARRAY` of `i32`.
+        let key_opt = unsafe {
+            let vt = var.Anonymous.Anonymous.vt;
+            if vt.0 == (VT_ARRAY.0 | VT_I4.0) {
+                key_from_safearray(var.Anonymous.Anonymous.Anonymous.parray)
+            } else {
+                None
+            }
+        };
+        // `var` owns the SAFEARRAY and frees it via VariantClear on Drop.
+        if let Some(k) = key_opt {
+            return k;
+        }
+    }
+
+    let sa = match unsafe { el.GetRuntimeId() } {
+        Ok(ptr) if !ptr.is_null() => ptr,
+        _ => return format!("noid-{fallback_idx}"),
+    };
+    let _guard = SafeArrayGuard(sa);
+    key_from_safearray(sa).unwrap_or_else(|| format!("noid-{fallback_idx}"))
+}
+
+fn read_cached_value_pattern(el: &IUIAutomationElement) -> Option<String> {
+    if let Ok(pattern) =
+        unsafe { el.GetCachedPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) }
+    {
+        if let Ok(bstr) = unsafe { pattern.CachedValue() } {
+            let s = String::from_utf16_lossy(&bstr);
+            return if s.is_empty() { None } else { Some(s) };
+        }
+    }
     let pattern: IUIAutomationValuePattern =
         unsafe { el.GetCurrentPatternAs(UIA_ValuePatternId) }.ok()?;
     let bstr = unsafe { pattern.CurrentValue() }.ok()?;
@@ -515,6 +571,32 @@ fn read_value_pattern(el: &IUIAutomationElement) -> Option<String> {
     }
 }
 
+/// Build an `IUIAutomationCacheRequest` that batch-fetches all properties needed by `observe()`
+/// in a single cross-process COM RPC per `FindAllBuildCache` / `BuildUpdatedCache` call.
+fn create_observe_cache_request(
+    automation: &IUIAutomation,
+) -> Result<IUIAutomationCacheRequest, String> {
+    let req = unsafe { automation.CreateCacheRequest() }
+        .map_err(|e| format!("UIA CreateCacheRequest failed: {e}"))?;
+    unsafe {
+        let _ = req.SetTreeScope(TreeScope_Element);
+        for prop_id in [
+            UIA_NamePropertyId,
+            UIA_ControlTypePropertyId,
+            UIA_BoundingRectanglePropertyId,
+            UIA_IsEnabledPropertyId,
+            UIA_IsPasswordPropertyId,
+            UIA_IsOffscreenPropertyId,
+            UIA_RuntimeIdPropertyId,
+            UIA_ValueValuePropertyId,
+        ] {
+            let _ = req.AddProperty(prop_id);
+        }
+        let _ = req.AddPattern(UIA_ValuePatternId);
+    }
+    Ok(req)
+}
+
 fn rect_from_win32(r: RECT) -> Rect {
     Rect {
         x: r.left,
@@ -524,7 +606,8 @@ fn rect_from_win32(r: RECT) -> Rect {
     }
 }
 
-/// Perform a breadth-first UIA ControlView walk rooted at `hwnd_raw`.
+/// Perform a breadth-first UIA ControlView walk rooted at `hwnd_raw` using batch caching
+/// (`IUIAutomationCacheRequest` + `FindAllBuildCache`) to minimize cross-process COM RPCs.
 /// Must be called ONLY on the dedicated COM MTA worker thread.
 fn observe_on_mta_thread(
     automation: &IUIAutomation,
@@ -551,10 +634,12 @@ fn observe_on_mta_thread(
     }
 
     let hwnd = HWND(hwnd_raw as *mut c_void);
-    let root = unsafe { automation.ElementFromHandle(hwnd) }
+    let cache_req = create_observe_cache_request(automation)?;
+    let control_cond: IUIAutomationCondition = unsafe { automation.ControlViewCondition() }
+        .map_err(|e| format!("UIA ControlViewCondition failed: {e}"))?;
+    let raw_root = unsafe { automation.ElementFromHandle(hwnd) }
         .map_err(|e| format!("UIA ElementFromHandle failed: {e}"))?;
-    let walker: IUIAutomationTreeWalker = unsafe { automation.ControlViewWalker() }
-        .map_err(|e| format!("UIA ControlViewWalker failed: {e}"))?;
+    let root = unsafe { raw_root.BuildUpdatedCache(&cache_req) }.unwrap_or(raw_root);
 
     let mut priority_queue: VecDeque<IUIAutomationElement> = VecDeque::new();
     let mut queue: VecDeque<IUIAutomationElement> = VecDeque::new();
@@ -567,45 +652,53 @@ fn observe_on_mta_thread(
         }
         visited += 1;
 
-        let offscreen = unsafe { node.CurrentIsOffscreen() }
+        let offscreen = unsafe { node.CachedIsOffscreen() }
+            .or_else(|_| unsafe { node.CurrentIsOffscreen() })
             .map(BOOL::as_bool)
             .unwrap_or(false);
         if offscreen {
             continue;
         }
 
-        let rect = unsafe { node.CurrentBoundingRectangle() }
+        let rect = unsafe { node.CachedBoundingRectangle() }
+            .or_else(|_| unsafe { node.CurrentBoundingRectangle() })
             .map(rect_from_win32)
             .unwrap_or_default();
 
         let mut is_modal_or_menu = false;
         if rect.w > 0 && rect.h > 0 && visited > 1 {
-            let ct_id = unsafe { node.CurrentControlType() }
+            let ct_id = unsafe { node.CachedControlType() }
+                .or_else(|_| unsafe { node.CurrentControlType() })
                 .map(|c| c.0)
                 .unwrap_or(0);
             is_modal_or_menu = matches!(ct_id, 50009 | 50032); // UIA Menu / Window (dialog/popup)
             let role = control_type_to_role(ct_id);
-            let is_password = unsafe { node.CurrentIsPassword() }
-                .map(BOOL::as_bool)
-                .unwrap_or(false);
-            let name = unsafe { node.CurrentName() }
+            let is_password_res = unsafe { node.CachedIsPassword() }
+                .or_else(|_| unsafe { node.CurrentIsPassword() })
+                .map(BOOL::as_bool);
+            let is_password = is_password_res.unwrap_or(false);
+            // Fail closed: never read value if `is_password` is true OR could not be determined.
+            let password_unknown = is_password_res.is_err();
+            let name = unsafe { node.CachedName() }
+                .or_else(|_| unsafe { node.CurrentName() })
                 .map(|b| String::from_utf16_lossy(&b))
                 .unwrap_or_default();
-            // Never read the value of a password field, even transiently.
-            let value = if is_password {
+            // Never read the value of a password field, even from the local cache.
+            let value = if is_password || password_unknown {
                 None
             } else if matches!(role, "edit" | "combobox" | "document" | "text" | "spinner") {
-                read_value_pattern(&node)
+                read_cached_value_pattern(&node)
             } else {
                 None
             };
 
             if should_keep_element(role, &name, value.as_deref(), is_password) {
-                let enabled = unsafe { node.CurrentIsEnabled() }
+                let enabled = unsafe { node.CachedIsEnabled() }
+                    .or_else(|_| unsafe { node.CurrentIsEnabled() })
                     .map(BOOL::as_bool)
                     .unwrap_or(true);
                 let next_id = (snap.elements.len() + 1) as u32;
-                let key = runtime_id_key(&node, next_id);
+                let key = cached_runtime_id_key(&node, next_id);
                 snap.elements.push(Element {
                     id: next_id,
                     key,
@@ -623,21 +716,25 @@ fn observe_on_mta_thread(
             break;
         }
 
-        let mut child_opt = unsafe { walker.GetFirstChildElement(&node) }.ok();
         let mut pending = priority_queue.len() + queue.len();
         let target_queue = if is_modal_or_menu {
             &mut priority_queue
         } else {
             &mut queue
         };
-        while let Some(child) = child_opt {
-            if visited + pending >= MAX_WALK_NODES {
-                break;
+        if let Ok(children) =
+            unsafe { node.FindAllBuildCache(TreeScope_Children, &control_cond, &cache_req) }
+        {
+            let count = unsafe { children.Length() }.unwrap_or(0).max(0);
+            for i in 0..count {
+                if visited + pending >= MAX_WALK_NODES {
+                    break;
+                }
+                if let Ok(child) = unsafe { children.GetElement(i) } {
+                    target_queue.push_back(child);
+                    pending += 1;
+                }
             }
-            let next = unsafe { walker.GetNextSiblingElement(&child) }.ok();
-            target_queue.push_back(child);
-            pending += 1;
-            child_opt = next;
         }
     }
 

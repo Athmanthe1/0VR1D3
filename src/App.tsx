@@ -1,5 +1,6 @@
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { useEffect, useState } from "react";
+import { ApprovalCardWindow } from "./components/ApprovalCardWindow";
 import { CommandBarWindow } from "./components/CommandBarWindow";
 import { SettingsWindow } from "./components/SettingsWindow";
 import { VoiceOrb } from "./components/VoiceOrb";
@@ -32,6 +33,9 @@ export function App() {
     };
   }, [label]);
 
+  if (label === "ApprovalCardWindow") {
+    return <ApprovalCardWindow />;
+  }
   if (label === "CommandBarWindow") {
     return <CommandBarWindow />;
   }

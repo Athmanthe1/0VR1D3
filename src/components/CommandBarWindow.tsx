@@ -256,13 +256,24 @@ export function CommandBarWindow() {
                 </span>
               </div>
               {drawer.update.status === "running" ? (
-                <button
-                  type="button"
-                  onClick={() => void ipc.stopTask()}
-                  className="shrink-0 rounded border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] focus-visible:outline-1 focus-visible:outline-[var(--accent-primary)]"
-                >
-                  Stop
-                </button>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  {drawer.update.paused && (
+                    <button
+                      type="button"
+                      onClick={() => void ipc.resumeTask()}
+                      className="shrink-0 rounded border border-[rgba(255,122,69,0.45)] bg-[rgba(255,122,69,0.15)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--accent-primary)] hover:opacity-90 focus-visible:outline-1 focus-visible:outline-[var(--accent-primary)]"
+                    >
+                      Resume
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => void ipc.stopTask()}
+                    className="shrink-0 rounded border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] focus-visible:outline-1 focus-visible:outline-[var(--accent-primary)]"
+                  >
+                    Stop
+                  </button>
+                </div>
               ) : (
                 <button
                   type="button"
@@ -290,10 +301,16 @@ export function CommandBarWindow() {
               <div className="flex shrink-0 items-center gap-2">
                 {drawer.update.metrics && (
                   <span
-                    title={`Step ${drawer.update.metrics.step} total ${drawer.update.metrics.total_ms}ms`}
-                    className="font-mono-code rounded border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-1.5 py-0 text-[10px] text-[var(--text-muted)]"
+                    title={
+                      drawer.update.metrics.attempt_summary
+                        ? `Step ${drawer.update.metrics.step} (${drawer.update.metrics.total_ms}ms) · ${drawer.update.metrics.attempt_summary}`
+                        : `Step ${drawer.update.metrics.step} total ${drawer.update.metrics.total_ms}ms`
+                    }
+                    className="font-mono-code max-w-[300px] truncate rounded border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-1.5 py-0 text-[10px] text-[var(--text-muted)]"
                   >
-                    {`observe ${drawer.update.metrics.observe_ms}ms · llm ${drawer.update.metrics.llm_ms}ms`}
+                    {drawer.update.metrics.attempt_summary
+                      ? `obs ${drawer.update.metrics.observe_ms}ms · ${drawer.update.metrics.attempt_summary}`
+                      : `observe ${drawer.update.metrics.observe_ms}ms · llm ${drawer.update.metrics.llm_ms}ms`}
                   </span>
                 )}
                 <span className="font-mono-code text-[var(--text-muted)]">

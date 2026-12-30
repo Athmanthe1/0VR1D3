@@ -2,7 +2,8 @@
 
 use crate::types::ConnectorError;
 use exec_core::engine::Turn;
-use exec_core::types::{Action, Element, Snapshot};
+use exec_core::policy;
+use exec_core::types::{Action, Direction, Element, Mode, Snapshot};
 use serde_json::{json, Map, Value};
 
 /// Conservative target token cap so requests fit Groq's free 8,000 TPM limit.
@@ -250,9 +251,72 @@ pub fn tool_specs() -> Vec<ToolSpec> {
     ]
 }
 
+fn sample_action_for_tool(name: &str) -> Option<Action> {
+    match name {
+        "list_windows" => Some(Action::ListWindows),
+        "focus_window" => Some(Action::FocusWindow { window: 1 }),
+        "open_app" => Some(Action::OpenApp {
+            name: String::new(),
+        }),
+        "open_url" => Some(Action::OpenUrl { url: String::new() }),
+        "click" => Some(Action::Click {
+            element: 1,
+            right: false,
+            double: false,
+        }),
+        "set_text" => Some(Action::SetText {
+            element: 1,
+            text: String::new(),
+        }),
+        "press_keys" => Some(Action::PressKeys {
+            keys: String::new(),
+        }),
+        "scroll" => Some(Action::Scroll {
+            element: 1,
+            direction: Direction::Down,
+        }),
+        "wait_for" => Some(Action::WaitFor {
+            text: String::new(),
+            seconds: 1,
+        }),
+        "screenshot" => Some(Action::Screenshot),
+        "click_point" => Some(Action::ClickPoint { x: 0, y: 0 }),
+        "point_at" => Some(Action::PointAt {
+            element: 1,
+            label: String::new(),
+        }),
+        "ask_user" => Some(Action::AskUser {
+            question: String::new(),
+        }),
+        "finish" => Some(Action::Finish {
+            success: false,
+            summary: String::new(),
+        }),
+        _ => None,
+    }
+}
+
+/// Returns only tools permitted by `exec_core::policy::mode_allows(mode, ...)`.
+/// Single source of truth so disallowed tools never waste LLM round-trips.
+pub fn tool_specs_for_mode(mode: Mode) -> Vec<ToolSpec> {
+    tool_specs()
+        .into_iter()
+        .filter(|spec| {
+            sample_action_for_tool(spec.name)
+                .map(|action| policy::mode_allows(mode, &action))
+                .unwrap_or(false)
+        })
+        .collect()
+}
+
 /// Convert all 14 tool specs into OpenAI/Groq `tools` array format.
 pub fn openai_tools_json() -> Value {
-    let items: Vec<Value> = tool_specs()
+    openai_tools_json_for_mode(Mode::Drive)
+}
+
+/// Convert mode-filtered tool specs into OpenAI/Groq `tools` array format.
+pub fn openai_tools_json_for_mode(mode: Mode) -> Value {
+    let items: Vec<Value> = tool_specs_for_mode(mode)
         .into_iter()
         .map(|spec| {
             json!({
@@ -270,7 +334,12 @@ pub fn openai_tools_json() -> Value {
 
 /// Convert all 14 tool specs into Gemini `tools` (`functionDeclarations`) format.
 pub fn gemini_tools_json() -> Value {
-    let decls: Vec<Value> = tool_specs()
+    gemini_tools_json_for_mode(Mode::Drive)
+}
+
+/// Convert mode-filtered tool specs into Gemini `tools` (`functionDeclarations`) format.
+pub fn gemini_tools_json_for_mode(mode: Mode) -> Value {
+    let decls: Vec<Value> = tool_specs_for_mode(mode)
         .into_iter()
         .map(|spec| {
             json!({
@@ -459,6 +528,11 @@ fn assemble_turn_message(
     out.push('\n');
     out.push_str("MODE: ");
     out.push_str(mode);
+    if mode == "Guide" {
+        out.push_str(
+            " (Guide mode can only point with point_at; never click, type, or press keys)",
+        );
+    }
     out.push('\n');
     if !plan_lines.is_empty() {
         out.push_str("PLAN:\n");
