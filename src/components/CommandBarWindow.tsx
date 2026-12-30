@@ -83,14 +83,6 @@ export function CommandBarWindow() {
     const trimmed = prompt.trim();
     if (!trimmed || isRunning) return;
 
-    if (activeMode !== "DryRun" && activeMode !== "Guide") {
-      setDrawer({
-        kind: "error",
-        text: `${activeMode} mode is disabled until Step 5 (Stop/Approval) and Step 6 pass. Switch to Dry or Guide.`,
-      });
-      return;
-    }
-
     if (!hasKey) {
       setDrawer({
         kind: "error",
@@ -137,7 +129,13 @@ export function CommandBarWindow() {
     <div className="flex h-full w-full items-start justify-center bg-transparent p-1">
       <div
         ref={containerRef}
-        className="w-full overflow-hidden rounded-xl border border-[var(--border-strong)] bg-[var(--bg-canvas)]"
+        className="w-full overflow-hidden rounded-xl border bg-[var(--bg-canvas)] transition-colors"
+        style={{
+          borderColor:
+            activeMode === "Drive"
+              ? "rgba(255, 122, 69, 0.55)"
+              : "var(--border-strong)",
+        }}
       >
         <form
           onSubmit={(e) => void handleSubmit(e)}

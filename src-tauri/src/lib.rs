@@ -646,12 +646,7 @@ fn start_task(
     if trimmed.is_empty() {
         return Err("Enter a goal before starting.".into());
     }
-    if !matches!(mode, Mode::DryRun | Mode::Guide) {
-        return Err(
-            "Background and Drive modes are disabled until Step 5 (Stop/Approval) and Step 6 pass."
-                .into(),
-        );
-    }
+    // Step 6 enables all four modes (DryRun, Guide, Background, Drive); safety gates stay in Rust.
 
     let (primary_provider, primary_model, backup_target) = {
         let prefs = state

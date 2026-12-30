@@ -96,7 +96,7 @@ jobs:
       - name: Run tests
         run: cargo test --workspace
 
-      - name: Build Windows backend test examples (M1/M2/M3/M4/M8)
+      - name: Build Windows backend test examples (M1-M6/M8)
         run: cargo build --release -p windows-backend --examples
 
       - name: Build Windows binary and NSIS installer
@@ -113,4 +113,7 @@ jobs:
             target/release/examples/guide_test.exe
             target/release/examples/safety_test_app.exe
             target/release/examples/m3_hook_test.exe
+            target/release/examples/m4_bg_test.exe
+            target/release/examples/m5_drive_test.exe
+            target/release/examples/m6_paint_test.exe
             target/release/bundle/nsis/*.exe

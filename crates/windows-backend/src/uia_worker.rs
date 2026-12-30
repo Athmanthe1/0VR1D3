@@ -10,15 +10,17 @@ use crate::model::{
     MAX_ELEMENTS, MAX_WALK_NODES, UIA_TIMEOUT_MS,
 };
 use exec_core::policy::Config as PolicyConfig;
-use exec_core::types::{Element, Rect, Snapshot};
+use exec_core::types::{Direction, Element, Rect, Snapshot};
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::sync::{mpsc, Once};
 use std::thread;
 use std::time::Duration;
-use windows::core::{BOOL, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, HANDLE, HWND, LPARAM, RECT};
+use windows::core::{BOOL, BSTR, PWSTR};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_ACCESS_DENIED, HANDLE, HWND, LPARAM, POINT, RECT,
+};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
 use windows::Win32::System::Com::{
@@ -38,11 +40,15 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::System::Variant::{VT_ARRAY, VT_I4};
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationCondition,
-    IUIAutomationElement, IUIAutomationValuePattern, TreeScope_Children, TreeScope_Element,
-    UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId, UIA_IsEnabledPropertyId,
-    UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId, UIA_NamePropertyId,
-    UIA_RuntimeIdPropertyId, UIA_ValuePatternId, UIA_ValueValuePropertyId,
+    CUIAutomation, ExpandCollapseState_Expanded, IUIAutomation, IUIAutomationCacheRequest,
+    IUIAutomationCondition, IUIAutomationElement, IUIAutomationExpandCollapsePattern,
+    IUIAutomationInvokePattern, IUIAutomationScrollPattern, IUIAutomationSelectionItemPattern,
+    IUIAutomationTogglePattern, IUIAutomationValuePattern, ScrollAmount_LargeDecrement,
+    ScrollAmount_LargeIncrement, ScrollAmount_NoAmount, TreeScope_Children, TreeScope_Element,
+    UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId, UIA_ExpandCollapsePatternId,
+    UIA_InvokePatternId, UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId,
+    UIA_IsPasswordPropertyId, UIA_NamePropertyId, UIA_RuntimeIdPropertyId, UIA_ScrollPatternId,
+    UIA_SelectionItemPatternId, UIA_TogglePatternId, UIA_ValuePatternId, UIA_ValueValuePropertyId,
 };
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -51,9 +57,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, EnumWindows, GetAncestor, GetClassNameW, GetForegroundWindow,
     GetSystemMetrics, GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW,
     GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
-    SetForegroundWindow, SetWindowDisplayAffinity, ShowWindow, GA_ROOT, GWL_EXSTYLE, GW_OWNER,
-    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_RESTORE,
-    WDA_EXCLUDEFROMCAPTURE, WS_EX_TOOLWINDOW,
+    SetForegroundWindow, SetWindowDisplayAffinity, ShowWindow, WindowFromPoint, GA_ROOT,
+    GWL_EXSTYLE, GW_OWNER, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN, SW_RESTORE, WDA_EXCLUDEFROMCAPTURE, WS_EX_TOOLWINDOW,
 };
 
 use crate::model::VirtualDesktop;
@@ -741,12 +747,310 @@ fn observe_on_mta_thread(
     Ok(finalize_snapshot(snap))
 }
 
+/// Error classification distinguishing timed-out (unknown outcome) calls from clean failures.
+#[derive(Debug, Clone)]
+pub enum UiaError {
+    Timeout(String),
+    Failed(String),
+}
+
+impl UiaError {
+    pub fn into_message(self) -> String {
+        match self {
+            UiaError::Timeout(m) | UiaError::Failed(m) => m,
+        }
+    }
+}
+
+fn verify_target_allowed(hwnd_raw: isize, policy_cfg: &PolicyConfig) -> Result<HWND, String> {
+    ensure_desktop_accessible()?;
+    if !is_valid_window(hwnd_raw) {
+        return Err("target window is no longer open".into());
+    }
+    let info = window_info_for_hwnd(hwnd_raw, 1);
+    if info.own_window || info.elevated || is_window_blocked(&info, policy_cfg) {
+        return Err("target window is blocked, elevated, or owned by 0VR1D3".into());
+    }
+    Ok(HWND(hwnd_raw as *mut c_void))
+}
+
+fn find_element_by_key(
+    automation: &IUIAutomation,
+    hwnd: HWND,
+    target_key: &str,
+) -> Result<IUIAutomationElement, String> {
+    if target_key.is_empty() || target_key.starts_with("noid-") {
+        return Err("element has no stable UIA runtime ID".into());
+    }
+
+    let cache_req = unsafe { automation.CreateCacheRequest() }
+        .map_err(|e| format!("UIA CreateCacheRequest failed: {e}"))?;
+    unsafe {
+        let _ = cache_req.SetTreeScope(TreeScope_Element);
+        let _ = cache_req.AddProperty(UIA_RuntimeIdPropertyId);
+        let _ = cache_req.AddProperty(UIA_ControlTypePropertyId);
+    }
+
+    let control_cond: IUIAutomationCondition = unsafe { automation.ControlViewCondition() }
+        .map_err(|e| format!("UIA ControlViewCondition failed: {e}"))?;
+    let raw_root = unsafe { automation.ElementFromHandle(hwnd) }
+        .map_err(|e| format!("UIA ElementFromHandle failed: {e}"))?;
+    let root = unsafe { raw_root.BuildUpdatedCache(&cache_req) }.unwrap_or(raw_root);
+
+    let mut priority_queue: VecDeque<IUIAutomationElement> = VecDeque::new();
+    let mut queue: VecDeque<IUIAutomationElement> = VecDeque::new();
+    queue.push_back(root);
+    let mut visited: usize = 0;
+
+    while let Some(node) = priority_queue.pop_front().or_else(|| queue.pop_front()) {
+        if visited >= MAX_WALK_NODES {
+            break;
+        }
+        visited += 1;
+
+        if visited > 1 {
+            let key = cached_runtime_id_key(&node, 0);
+            if key == target_key {
+                return Ok(node);
+            }
+        }
+
+        let ct_id = unsafe { node.CachedControlType() }
+            .or_else(|_| unsafe { node.CurrentControlType() })
+            .map(|c| c.0)
+            .unwrap_or(0);
+        let is_modal_or_menu = matches!(ct_id, 50009 | 50032);
+        let mut pending = priority_queue.len() + queue.len();
+        let target_queue = if is_modal_or_menu {
+            &mut priority_queue
+        } else {
+            &mut queue
+        };
+        if let Ok(children) =
+            unsafe { node.FindAllBuildCache(TreeScope_Children, &control_cond, &cache_req) }
+        {
+            let count = unsafe { children.Length() }.unwrap_or(0).max(0);
+            for i in 0..count {
+                if visited + pending >= MAX_WALK_NODES {
+                    break;
+                }
+                if let Ok(child) = unsafe { children.GetElement(i) } {
+                    target_queue.push_back(child);
+                    pending += 1;
+                }
+            }
+        }
+    }
+
+    Err("element not found by runtime ID".into())
+}
+
+fn ensure_not_password(el: &IUIAutomationElement) -> Result<(), String> {
+    let is_pw = unsafe { el.CurrentIsPassword() }.map(BOOL::as_bool);
+    match is_pw {
+        Ok(false) => Ok(()),
+        Ok(true) => Err("password field is blocked".into()),
+        Err(_) => Err("cannot confirm field is not a password field".into()),
+    }
+}
+
+fn invoke_on_mta_thread(
+    automation: &IUIAutomation,
+    hwnd_raw: isize,
+    key: &str,
+    policy_cfg: &PolicyConfig,
+) -> Result<String, String> {
+    let hwnd = verify_target_allowed(hwnd_raw, policy_cfg)?;
+    let el = find_element_by_key(automation, hwnd, key)?;
+    ensure_not_password(&el)?;
+
+    if let Ok(p) =
+        unsafe { el.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) }
+    {
+        unsafe { p.Invoke() }.map_err(|e| format!("InvokePattern failed: {e}"))?;
+        return Ok("invoked".into());
+    }
+    if let Ok(p) =
+        unsafe { el.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId) }
+    {
+        unsafe { p.Toggle() }.map_err(|e| format!("TogglePattern failed: {e}"))?;
+        return Ok("toggled".into());
+    }
+    if let Ok(p) = unsafe {
+        el.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
+    } {
+        unsafe { p.Select() }.map_err(|e| format!("SelectionItemPattern failed: {e}"))?;
+        return Ok("selected".into());
+    }
+    if let Ok(p) = unsafe {
+        el.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId)
+    } {
+        let state = unsafe { p.CurrentExpandCollapseState() };
+        if matches!(state, Ok(s) if s == ExpandCollapseState_Expanded) {
+            unsafe { p.Collapse() }.map_err(|e| format!("ExpandCollapse Collapse failed: {e}"))?;
+            return Ok("collapsed".into());
+        } else {
+            unsafe { p.Expand() }.map_err(|e| format!("ExpandCollapse Expand failed: {e}"))?;
+            return Ok("expanded".into());
+        }
+    }
+
+    Err("no supported UIA click pattern (Invoke/Toggle/SelectionItem/ExpandCollapse)".into())
+}
+
+fn set_value_on_mta_thread(
+    automation: &IUIAutomation,
+    hwnd_raw: isize,
+    key: &str,
+    text: &str,
+    policy_cfg: &PolicyConfig,
+) -> Result<String, String> {
+    let hwnd = verify_target_allowed(hwnd_raw, policy_cfg)?;
+    let el = find_element_by_key(automation, hwnd, key)?;
+    ensure_not_password(&el)?;
+
+    let pattern: IUIAutomationValuePattern = unsafe { el.GetCurrentPatternAs(UIA_ValuePatternId) }
+        .map_err(|_| "element does not support UIA ValuePattern".to_string())?;
+    let val = BSTR::from(text);
+    unsafe { pattern.SetValue(&val) }.map_err(|e| format!("ValuePattern::SetValue failed: {e}"))?;
+    Ok("set via ValuePattern".into())
+}
+
+fn scroll_on_mta_thread(
+    automation: &IUIAutomation,
+    hwnd_raw: isize,
+    key: &str,
+    direction: Direction,
+    policy_cfg: &PolicyConfig,
+) -> Result<String, String> {
+    let hwnd = verify_target_allowed(hwnd_raw, policy_cfg)?;
+    let el = find_element_by_key(automation, hwnd, key)?;
+
+    let pattern: IUIAutomationScrollPattern =
+        unsafe { el.GetCurrentPatternAs(UIA_ScrollPatternId) }
+            .map_err(|_| "element does not support UIA ScrollPattern".to_string())?;
+    let (h_amt, v_amt) = match direction {
+        Direction::Up => (ScrollAmount_NoAmount, ScrollAmount_LargeDecrement),
+        Direction::Down => (ScrollAmount_NoAmount, ScrollAmount_LargeIncrement),
+        Direction::Left => (ScrollAmount_LargeDecrement, ScrollAmount_NoAmount),
+        Direction::Right => (ScrollAmount_LargeIncrement, ScrollAmount_NoAmount),
+    };
+    unsafe { pattern.Scroll(h_amt, v_amt) }
+        .map_err(|e| format!("ScrollPattern::Scroll failed: {e}"))?;
+    Ok("scrolled via ScrollPattern".into())
+}
+
+fn focus_element_on_mta_thread(
+    automation: &IUIAutomation,
+    hwnd_raw: isize,
+    key: &str,
+    policy_cfg: &PolicyConfig,
+) -> Result<(), String> {
+    let hwnd = verify_target_allowed(hwnd_raw, policy_cfg)?;
+    let el = find_element_by_key(automation, hwnd, key)?;
+    ensure_not_password(&el)?;
+    unsafe { el.SetFocus() }.map_err(|e| format!("UIA SetFocus failed: {e}"))
+}
+
+fn hit_test_on_mta_thread(
+    automation: &IUIAutomation,
+    hwnd_raw: isize,
+    target_key: &str,
+    x: i32,
+    y: i32,
+    policy_cfg: &PolicyConfig,
+) -> Result<bool, String> {
+    let target_hwnd = verify_target_allowed(hwnd_raw, policy_cfg)?;
+    let pt = POINT { x, y };
+
+    // Fast Win32 check: make sure another window is not covering the point.
+    let win_at_pt = unsafe { WindowFromPoint(pt) };
+    if win_at_pt.is_invalid() {
+        return Ok(false);
+    }
+    let root_at_pt = unsafe { GetAncestor(win_at_pt, GA_ROOT) };
+    let actual_root = if !root_at_pt.is_invalid() {
+        root_at_pt
+    } else {
+        win_at_pt
+    };
+    if actual_root != target_hwnd {
+        let target_pid = window_pid(target_hwnd);
+        let actual_pid = window_pid(actual_root);
+        if target_pid == 0 || actual_pid != target_pid {
+            return Ok(false);
+        }
+    }
+
+    if target_key.is_empty() || target_key.starts_with("noid-") {
+        return Ok(false);
+    }
+
+    // Walk up from ElementFromPoint along ControlViewWalker to confirm hit element is target or descendant.
+    let hit = unsafe { automation.ElementFromPoint(pt) }
+        .map_err(|e| format!("ElementFromPoint failed: {e}"))?;
+    let walker = unsafe { automation.ControlViewWalker() }
+        .map_err(|e| format!("ControlViewWalker failed: {e}"))?;
+
+    let mut current = Some(hit);
+    for _ in 0..32 {
+        let Some(node) = current.take() else {
+            break;
+        };
+        let key = cached_runtime_id_key(&node, 0);
+        if key == target_key {
+            return Ok(true);
+        }
+        current = unsafe { walker.GetParentElement(&node) }.ok();
+    }
+    Ok(false)
+}
+
 enum WorkerRequest {
     Observe {
         hwnd: isize,
         blocked_apps: Vec<String>,
         blocked_title_words: Vec<String>,
         reply: mpsc::Sender<Result<Snapshot, String>>,
+    },
+    Invoke {
+        hwnd: isize,
+        key: String,
+        blocked_apps: Vec<String>,
+        blocked_title_words: Vec<String>,
+        reply: mpsc::Sender<Result<String, String>>,
+    },
+    SetValue {
+        hwnd: isize,
+        key: String,
+        text: String,
+        blocked_apps: Vec<String>,
+        blocked_title_words: Vec<String>,
+        reply: mpsc::Sender<Result<String, String>>,
+    },
+    Scroll {
+        hwnd: isize,
+        key: String,
+        direction: Direction,
+        blocked_apps: Vec<String>,
+        blocked_title_words: Vec<String>,
+        reply: mpsc::Sender<Result<String, String>>,
+    },
+    FocusElement {
+        hwnd: isize,
+        key: String,
+        blocked_apps: Vec<String>,
+        blocked_title_words: Vec<String>,
+        reply: mpsc::Sender<Result<(), String>>,
+    },
+    HitTest {
+        hwnd: isize,
+        key: String,
+        x: i32,
+        y: i32,
+        blocked_apps: Vec<String>,
+        blocked_title_words: Vec<String>,
+        reply: mpsc::Sender<Result<bool, String>>,
     },
 }
 
@@ -781,6 +1085,97 @@ fn spawn_worker() -> mpsc::Sender<WorkerRequest> {
                         };
                         let _ = reply.send(res);
                     }
+                    WorkerRequest::Invoke {
+                        hwnd,
+                        key,
+                        blocked_apps,
+                        blocked_title_words,
+                        reply,
+                    } => {
+                        let policy_cfg = PolicyConfig {
+                            blocked_apps,
+                            blocked_title_words,
+                        };
+                        let res = match &automation {
+                            Ok(uia) => invoke_on_mta_thread(uia, hwnd, &key, &policy_cfg),
+                            Err(err) => Err(err.clone()),
+                        };
+                        let _ = reply.send(res);
+                    }
+                    WorkerRequest::SetValue {
+                        hwnd,
+                        key,
+                        text,
+                        blocked_apps,
+                        blocked_title_words,
+                        reply,
+                    } => {
+                        let policy_cfg = PolicyConfig {
+                            blocked_apps,
+                            blocked_title_words,
+                        };
+                        let res = match &automation {
+                            Ok(uia) => set_value_on_mta_thread(uia, hwnd, &key, &text, &policy_cfg),
+                            Err(err) => Err(err.clone()),
+                        };
+                        let _ = reply.send(res);
+                    }
+                    WorkerRequest::Scroll {
+                        hwnd,
+                        key,
+                        direction,
+                        blocked_apps,
+                        blocked_title_words,
+                        reply,
+                    } => {
+                        let policy_cfg = PolicyConfig {
+                            blocked_apps,
+                            blocked_title_words,
+                        };
+                        let res = match &automation {
+                            Ok(uia) => {
+                                scroll_on_mta_thread(uia, hwnd, &key, direction, &policy_cfg)
+                            }
+                            Err(err) => Err(err.clone()),
+                        };
+                        let _ = reply.send(res);
+                    }
+                    WorkerRequest::FocusElement {
+                        hwnd,
+                        key,
+                        blocked_apps,
+                        blocked_title_words,
+                        reply,
+                    } => {
+                        let policy_cfg = PolicyConfig {
+                            blocked_apps,
+                            blocked_title_words,
+                        };
+                        let res = match &automation {
+                            Ok(uia) => focus_element_on_mta_thread(uia, hwnd, &key, &policy_cfg),
+                            Err(err) => Err(err.clone()),
+                        };
+                        let _ = reply.send(res);
+                    }
+                    WorkerRequest::HitTest {
+                        hwnd,
+                        key,
+                        x,
+                        y,
+                        blocked_apps,
+                        blocked_title_words,
+                        reply,
+                    } => {
+                        let policy_cfg = PolicyConfig {
+                            blocked_apps,
+                            blocked_title_words,
+                        };
+                        let res = match &automation {
+                            Ok(uia) => hit_test_on_mta_thread(uia, hwnd, &key, x, y, &policy_cfg),
+                            Err(err) => Err(err.clone()),
+                        };
+                        let _ = reply.send(res);
+                    }
                 }
             }
         });
@@ -809,53 +1204,159 @@ impl UiaWorker {
         }
     }
 
-    pub fn observe(&mut self, hwnd: isize, policy_cfg: &PolicyConfig) -> Result<Snapshot, String> {
+    fn send_and_wait<T>(
+        &mut self,
+        label: &str,
+        make_req: impl Fn(mpsc::Sender<Result<T, String>>) -> WorkerRequest,
+    ) -> Result<T, UiaError> {
         let tx = self.tx.get_or_insert_with(spawn_worker).clone();
         let (reply_tx, reply_rx) = mpsc::channel();
-        let req = WorkerRequest::Observe {
-            hwnd,
-            blocked_apps: policy_cfg.blocked_apps.clone(),
-            blocked_title_words: policy_cfg.blocked_title_words.clone(),
-            reply: reply_tx,
-        };
-
-        if tx.send(req).is_err() {
-            // Worker exited unexpectedly; respawn once for this dead-channel case.
+        if tx.send(make_req(reply_tx)).is_err() {
+            // Worker exited unexpectedly before accepting the request; respawn once.
             let fresh = spawn_worker();
             let (retry_tx, retry_rx) = mpsc::channel();
             fresh
-                .send(WorkerRequest::Observe {
-                    hwnd,
-                    blocked_apps: policy_cfg.blocked_apps.clone(),
-                    blocked_title_words: policy_cfg.blocked_title_words.clone(),
-                    reply: retry_tx,
-                })
-                .map_err(|_| "UIA worker thread failed to start".to_string())?;
+                .send(make_req(retry_tx))
+                .map_err(|_| UiaError::Failed("UIA worker thread failed to start".into()))?;
             self.tx = Some(fresh);
-            return self.wait_reply(retry_rx);
+            return self.wait_reply_typed(label, retry_rx);
         }
-
-        self.wait_reply(reply_rx)
+        self.wait_reply_typed(label, reply_rx)
     }
 
-    fn wait_reply(
+    fn wait_reply_typed<T>(
         &mut self,
-        reply_rx: mpsc::Receiver<Result<Snapshot, String>>,
-    ) -> Result<Snapshot, String> {
+        label: &str,
+        reply_rx: mpsc::Receiver<Result<T, String>>,
+    ) -> Result<T, UiaError> {
         match reply_rx.recv_timeout(self.timeout) {
-            Ok(result) => result,
+            Ok(Ok(val)) => Ok(val),
+            Ok(Err(err)) => Err(UiaError::Failed(err)),
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 // Abandon the wedged worker thread (do NOT join); next call spawns a fresh MTA thread.
                 self.tx = None;
-                Err(format!(
-                    "UIA observe timed out after {} ms; abandoned wedged worker thread",
+                Err(UiaError::Timeout(format!(
+                    "UIA {label} timed out after {} ms; abandoned wedged worker thread",
                     self.timeout.as_millis()
-                ))
+                )))
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 self.tx = None;
-                Err("UIA worker thread terminated unexpectedly".into())
+                Err(UiaError::Failed(
+                    "UIA worker thread terminated unexpectedly".into(),
+                ))
             }
         }
+    }
+
+    pub fn observe(&mut self, hwnd: isize, policy_cfg: &PolicyConfig) -> Result<Snapshot, String> {
+        let apps = policy_cfg.blocked_apps.clone();
+        let words = policy_cfg.blocked_title_words.clone();
+        self.send_and_wait("observe", |reply| WorkerRequest::Observe {
+            hwnd,
+            blocked_apps: apps.clone(),
+            blocked_title_words: words.clone(),
+            reply,
+        })
+        .map_err(UiaError::into_message)
+    }
+
+    pub fn invoke(
+        &mut self,
+        hwnd: isize,
+        key: &str,
+        policy_cfg: &PolicyConfig,
+    ) -> Result<String, UiaError> {
+        let key_s = key.to_string();
+        let apps = policy_cfg.blocked_apps.clone();
+        let words = policy_cfg.blocked_title_words.clone();
+        self.send_and_wait("invoke", |reply| WorkerRequest::Invoke {
+            hwnd,
+            key: key_s.clone(),
+            blocked_apps: apps.clone(),
+            blocked_title_words: words.clone(),
+            reply,
+        })
+    }
+
+    pub fn set_value(
+        &mut self,
+        hwnd: isize,
+        key: &str,
+        text: &str,
+        policy_cfg: &PolicyConfig,
+    ) -> Result<String, UiaError> {
+        let key_s = key.to_string();
+        let text_s = text.to_string();
+        let apps = policy_cfg.blocked_apps.clone();
+        let words = policy_cfg.blocked_title_words.clone();
+        self.send_and_wait("set_value", |reply| WorkerRequest::SetValue {
+            hwnd,
+            key: key_s.clone(),
+            text: text_s.clone(),
+            blocked_apps: apps.clone(),
+            blocked_title_words: words.clone(),
+            reply,
+        })
+    }
+
+    pub fn scroll(
+        &mut self,
+        hwnd: isize,
+        key: &str,
+        direction: Direction,
+        policy_cfg: &PolicyConfig,
+    ) -> Result<String, UiaError> {
+        let key_s = key.to_string();
+        let apps = policy_cfg.blocked_apps.clone();
+        let words = policy_cfg.blocked_title_words.clone();
+        self.send_and_wait("scroll", |reply| WorkerRequest::Scroll {
+            hwnd,
+            key: key_s.clone(),
+            direction,
+            blocked_apps: apps.clone(),
+            blocked_title_words: words.clone(),
+            reply,
+        })
+    }
+
+    pub fn focus_element(
+        &mut self,
+        hwnd: isize,
+        key: &str,
+        policy_cfg: &PolicyConfig,
+    ) -> Result<(), UiaError> {
+        let key_s = key.to_string();
+        let apps = policy_cfg.blocked_apps.clone();
+        let words = policy_cfg.blocked_title_words.clone();
+        self.send_and_wait("focus_element", |reply| WorkerRequest::FocusElement {
+            hwnd,
+            key: key_s.clone(),
+            blocked_apps: apps.clone(),
+            blocked_title_words: words.clone(),
+            reply,
+        })
+    }
+
+    pub fn hit_test(
+        &mut self,
+        hwnd: isize,
+        key: &str,
+        x: i32,
+        y: i32,
+        policy_cfg: &PolicyConfig,
+    ) -> Result<bool, UiaError> {
+        let key_s = key.to_string();
+        let apps = policy_cfg.blocked_apps.clone();
+        let words = policy_cfg.blocked_title_words.clone();
+        self.send_and_wait("hit_test", |reply| WorkerRequest::HitTest {
+            hwnd,
+            key: key_s.clone(),
+            x,
+            y,
+            blocked_apps: apps.clone(),
+            blocked_title_words: words.clone(),
+            reply,
+        })
     }
 }

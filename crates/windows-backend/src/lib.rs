@@ -1,11 +1,13 @@
 //! Windows automation backend and OS secret storage for 0VR1D3.
 //!
-//! All Win32 / UI Automation implementations are gated behind `#[cfg(windows)]`
-//! so Linux checks and tests remain clean. Step 4 (M1–M2) provides read-only
-//! observation (`observe()`), `list_windows`, `focus_window`, `wait_for`, and
-//! the native Win32 click-through `GuideOverlay` (`point_at`).
+//! All Win32 / WinRT / UI Automation implementations are gated behind `#[cfg(windows)]`
+//! so Linux checks, lints, and unit tests remain green.
+//! Step 6 (M4–M6) adds Background UIA actions (`click`, `set_text`, `scroll`, `open_app`,
+//! `open_url`), Drive `SendInput` with `OVR1D3_EXTRA_INFO` tagging and RAII key release,
+//! and single-window Windows Graphics Capture (`screenshot` + `click_point`).
 
 pub mod backend;
+pub mod input_math;
 pub mod model;
 pub mod safety_state;
 pub mod secret_store;
@@ -15,11 +17,24 @@ pub mod guide_overlay;
 #[cfg(windows)]
 pub mod hooks;
 #[cfg(windows)]
+pub mod input_drive;
+#[cfg(windows)]
+pub mod shell_apps;
+#[cfg(windows)]
 pub mod uia_worker;
+#[cfg(windows)]
+pub mod wgc_capture;
 
 pub use backend::{
     enable_per_monitor_dpi_aware, get_window_rect, list_desktop_windows,
     set_window_exclude_from_capture, start_input_hooks, InputHookHandle, WindowsBackend,
+};
+pub use input_math::{
+    compute_scaled_dimensions, downscale_bgra_to_rgba, encode_rgba_png, interpolate_mouse_path,
+    is_safe_app_query, is_safe_aumid, is_safe_http_url, match_start_menu_app, parse_key_chord,
+    split_typing_chunks, CaptureMeta, HeldInputTracker, KeySpec, MouseButton, ParsedChord,
+    StartMenuApp, StartMenuTarget, TextSegment, MAX_SCREENSHOT_WIDTH, MOUSE_MOVE_DURATION_MS,
+    MOUSE_MOVE_STEPS, SETTLE_MAX_MS, SETTLE_STABLE_MS, TYPING_CHUNK_CHARS,
 };
 pub use model::{
     compute_overlay_layout, finalize_snapshot, format_overlay_label, format_window_list,

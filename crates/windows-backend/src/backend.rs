@@ -1,16 +1,26 @@
 //! Cross-platform `WindowsBackend` implementing `exec_core::engine::Backend`.
 //!
-//! **Step 4 (M1–M2) safety scope:** Strictly read-only observation (`observe`,
-//! `list_windows`, `wait_for`), window targeting (`focus_window`), and click-through
-//! `GuideOverlay` highlighting (`point_at`). Real mouse/keyboard input (`SendInput`),
-//! UIA invoke/set_value patterns, `ShellExecute`, and screenshots are NOT wired here.
+//! Step 6 (M4–M6):
+//! - **M4 (`Background`):** UIA patterns (`Invoke`, `Toggle`, `SelectionItem`, `ExpandCollapse`,
+//!   `ValuePattern`, `ScrollPattern`) without moving the mouse or stealing focus, plus safe
+//!   Start Menu `open_app`, `http://`/`https://` `open_url`, and `wait_for`.
+//! - **M5 (`Drive`):** `SendInput` tagged with `OVR1D3_EXTRA_INFO`, smooth virtual-desktop
+//!   mouse travel (~150 ms), foreground + UIA hit-test guards, modifier-release wait, 20-char
+//!   chunked Unicode typing (`\n` -> `Shift+Enter`), `press_keys`, and RAII `Drop` release.
+//! - **M6 (`WGC`):** Single-window Windows Graphics Capture (`screenshot` <= 1280 px PNG)
+//!   and exact `click_point` inverse mapping back into physical screen pixels.
 
+use crate::input_math::CaptureMeta;
+#[cfg(windows)]
+use crate::input_math::{SETTLE_MAX_MS, SETTLE_POLL_MS, SETTLE_STABLE_MS};
 use crate::model::{
     format_overlay_label, format_window_list, snapshot_contains_text, snapshot_fingerprint,
     WindowInfo, GUIDE_WAIT_MAX_MS, POLL_INTERVAL_MS, WAIT_FOR_MAX_SECS,
 };
 use exec_core::engine::Backend;
 use exec_core::policy::Config as PolicyConfig;
+#[cfg(any(windows, test))]
+use exec_core::types::Direction;
 use exec_core::types::{Action, Mode, Outcome, Rect, Snapshot};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -19,7 +29,7 @@ use std::time::{Duration, Instant};
 #[cfg(windows)]
 use crate::guide_overlay::GuideOverlay;
 #[cfg(windows)]
-use crate::uia_worker::UiaWorker;
+use crate::uia_worker::{UiaError, UiaWorker};
 
 /// Enable Per-Monitor DPI Awareness V2 on Windows (no-op on non-Windows hosts).
 pub fn enable_per_monitor_dpi_aware() {
@@ -101,11 +111,20 @@ fn sleep_interruptible(total: Duration, cancel: &AtomicBool) -> bool {
     !cancel.load(Ordering::SeqCst)
 }
 
-/// Read-only M1/M2 implementation of `exec_core::engine::Backend`.
+#[cfg(windows)]
+fn rect_center(r: &Rect) -> Option<(i32, i32)> {
+    if r.w <= 0 || r.h <= 0 {
+        return None;
+    }
+    Some((r.x.saturating_add(r.w / 2), r.y.saturating_add(r.h / 2)))
+}
+
+/// Full M1–M6 implementation of `exec_core::engine::Backend`.
 pub struct WindowsBackend {
     policy: PolicyConfig,
     target_hwnd: Option<isize>,
     last_windows: Vec<WindowInfo>,
+    last_capture: Option<CaptureMeta>,
     #[cfg(windows)]
     uia: UiaWorker,
     #[cfg(windows)]
@@ -129,6 +148,7 @@ impl WindowsBackend {
             policy,
             target_hwnd: None,
             last_windows: Vec::new(),
+            last_capture: None,
             #[cfg(windows)]
             uia: UiaWorker::new(),
             #[cfg(windows)]
@@ -139,6 +159,7 @@ impl WindowsBackend {
     /// Clear any previous target and lock onto the active non-own foreground window.
     pub fn capture_target_window(&mut self) -> Result<(), String> {
         self.target_hwnd = None;
+        self.last_capture = None;
         #[cfg(windows)]
         {
             let hwnd = crate::uia_worker::pick_target_hwnd(None)?;
@@ -151,9 +172,20 @@ impl WindowsBackend {
         }
     }
 
+    /// Explicitly target a specific top-level window handle (used by M4–M6 test runners).
+    pub fn set_target_hwnd(&mut self, hwnd: isize) {
+        self.target_hwnd = if hwnd == 0 { None } else { Some(hwnd) };
+        self.last_capture = None;
+    }
+
     /// Return raw tracked target HWND (`None` until captured or on non-Windows).
     pub fn target_hwnd(&self) -> Option<isize> {
         self.target_hwnd
+    }
+
+    /// Return metadata for the most recent `screenshot` capture.
+    pub fn last_capture_meta(&self) -> Option<CaptureMeta> {
+        self.last_capture.clone()
     }
 
     /// Display the native `GuideOverlay` on a physical virtual-desktop rect.
@@ -197,12 +229,66 @@ impl WindowsBackend {
         {
             crate::uia_worker::focus_hwnd(win.hwnd)?;
             self.target_hwnd = Some(win.hwnd);
+            self.last_capture = None;
             Ok(format!("focused {} ({})", win.index, win.app))
         }
         #[cfg(not(windows))]
         {
             Err("focus_window is only supported on Windows".into())
         }
+    }
+
+    /// Poll `observe()` after an action until the screen fingerprint stays unchanged
+    /// for 300 ms (at most 3 seconds). Returns the final settled fingerprint if observed.
+    #[cfg(windows)]
+    fn wait_until_settled(&mut self, cancel: &AtomicBool) -> Option<u64> {
+        let start = Instant::now();
+        let max_wait = Duration::from_millis(SETTLE_MAX_MS);
+        let stable_needed = Duration::from_millis(SETTLE_STABLE_MS);
+        let poll = Duration::from_millis(SETTLE_POLL_MS);
+
+        let mut last_fp: Option<u64> = None;
+        let mut stable_since = Instant::now();
+
+        while start.elapsed() < max_wait {
+            if cancel.load(Ordering::SeqCst) {
+                break;
+            }
+            if let Ok(snap) = self.observe() {
+                let fp = snapshot_fingerprint(&snap);
+                if Some(fp) == last_fp {
+                    if stable_since.elapsed() >= stable_needed {
+                        return Some(fp);
+                    }
+                } else {
+                    last_fp = Some(fp);
+                    stable_since = Instant::now();
+                }
+            } else {
+                break;
+            }
+            if !sleep_interruptible(poll, cancel) {
+                break;
+            }
+        }
+        last_fp
+    }
+
+    /// Settle after a mutating control action (`click`, `set_text`, `scroll`), returning
+    /// `Outcome::NoChange` when the screen fingerprint did not change.
+    #[cfg(windows)]
+    fn finish_mutating_action(
+        &mut self,
+        before_fp: u64,
+        note: String,
+        cancel: &AtomicBool,
+    ) -> Outcome {
+        if let Some(after_fp) = self.wait_until_settled(cancel) {
+            if after_fp == before_fp {
+                return Outcome::NoChange;
+            }
+        }
+        Outcome::Done(note)
     }
 
     fn perform_list_windows(&mut self) -> Outcome {
@@ -293,6 +379,349 @@ impl WindowsBackend {
         self.hide_overlay();
         outcome
     }
+
+    #[cfg(windows)]
+    fn perform_click(
+        &mut self,
+        element_id: u32,
+        right: bool,
+        double: bool,
+        snapshot: &Snapshot,
+        mode: Mode,
+        cancel: &AtomicBool,
+    ) -> Outcome {
+        let Some(el) = snapshot.element(element_id) else {
+            return Outcome::Failed(format!("no element with number {element_id}"));
+        };
+        if el.is_password {
+            return Outcome::Failed("password field is blocked".into());
+        }
+        let hwnd = match crate::uia_worker::pick_target_hwnd(self.target_hwnd) {
+            Ok(h) => {
+                self.target_hwnd = Some(h);
+                h
+            }
+            Err(e) => return Outcome::Failed(e),
+        };
+        let before_fp = snapshot_fingerprint(snapshot);
+
+        // Right-click and double-click always require real virtual mouse input (Drive only).
+        if right || double {
+            if mode != Mode::Drive {
+                return Outcome::Failed("right/double click requires Drive mode".into());
+            }
+            return self.perform_drive_element_click(
+                hwnd, &el.key, &el.rect, right, double, before_fp, cancel,
+            );
+        }
+
+        // Background/UIA-first click (no mouse move, no focus theft).
+        match self.uia.invoke(hwnd, &el.key, &self.policy) {
+            Ok(how) => self.finish_mutating_action(before_fp, how, cancel),
+            Err(UiaError::Timeout(msg)) => Outcome::Unknown(msg),
+            Err(UiaError::Failed(msg)) => {
+                if mode != Mode::Drive {
+                    return Outcome::Failed(msg);
+                }
+                self.perform_drive_element_click(
+                    hwnd, &el.key, &el.rect, false, false, before_fp, cancel,
+                )
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[allow(clippy::too_many_arguments)]
+    fn perform_drive_element_click(
+        &mut self,
+        hwnd: isize,
+        key: &str,
+        rect: &Rect,
+        right: bool,
+        double: bool,
+        before_fp: u64,
+        cancel: &AtomicBool,
+    ) -> Outcome {
+        let Some((cx, cy)) = rect_center(rect) else {
+            return Outcome::Failed("element has empty bounds".into());
+        };
+        if let Err(e) = crate::input_drive::ensure_foreground_target(hwnd) {
+            return Outcome::Failed(e);
+        }
+        match self.uia.hit_test(hwnd, key, cx, cy, &self.policy) {
+            Ok(true) => {}
+            Ok(false) => return Outcome::Failed("covered".into()),
+            Err(UiaError::Timeout(msg)) => return Outcome::Unknown(msg),
+            Err(UiaError::Failed(msg)) => return Outcome::Failed(msg),
+        }
+        if let Err(e) = crate::input_drive::click_at(hwnd, cx, cy, right, double, cancel) {
+            return Outcome::Failed(e);
+        }
+        let desc = match (right, double) {
+            (true, _) => "right-clicked",
+            (false, true) => "double-clicked",
+            (false, false) => "clicked",
+        };
+        self.finish_mutating_action(before_fp, desc.into(), cancel)
+    }
+
+    #[cfg(windows)]
+    fn perform_set_text(
+        &mut self,
+        element_id: u32,
+        text: &str,
+        snapshot: &Snapshot,
+        mode: Mode,
+        cancel: &AtomicBool,
+    ) -> Outcome {
+        let Some(el) = snapshot.element(element_id) else {
+            return Outcome::Failed(format!("no element with number {element_id}"));
+        };
+        if el.is_password {
+            return Outcome::Failed("password field is blocked".into());
+        }
+        let hwnd = match crate::uia_worker::pick_target_hwnd(self.target_hwnd) {
+            Ok(h) => {
+                self.target_hwnd = Some(h);
+                h
+            }
+            Err(e) => return Outcome::Failed(e),
+        };
+        let before_fp = snapshot_fingerprint(snapshot);
+
+        // Background/UIA-first: ValuePattern::SetValue without stealing focus.
+        match self.uia.set_value(hwnd, &el.key, text, &self.policy) {
+            Ok(note) => self.finish_mutating_action(before_fp, note, cancel),
+            Err(UiaError::Timeout(msg)) => Outcome::Unknown(msg),
+            Err(UiaError::Failed(msg)) => {
+                if mode != Mode::Drive {
+                    return Outcome::Failed(msg);
+                }
+                if let Err(e) = crate::input_drive::ensure_foreground_target(hwnd) {
+                    return Outcome::Failed(e);
+                }
+                // Drive fallback: focus element (via UIA SetFocus, or click if needed), Ctrl+A, chunked Unicode typing.
+                let focused = self.uia.focus_element(hwnd, &el.key, &self.policy);
+                if let Err(UiaError::Timeout(t)) = focused {
+                    return Outcome::Unknown(t);
+                }
+                if focused.is_err() {
+                    let Some((cx, cy)) = rect_center(&el.rect) else {
+                        return Outcome::Failed("element cannot be focused or clicked".into());
+                    };
+                    match self.uia.hit_test(hwnd, &el.key, cx, cy, &self.policy) {
+                        Ok(true) => {}
+                        Ok(false) => return Outcome::Failed("covered".into()),
+                        Err(UiaError::Timeout(t)) => return Outcome::Unknown(t),
+                        Err(UiaError::Failed(e)) => return Outcome::Failed(e),
+                    }
+                    if let Err(e) = crate::input_drive::click_at(hwnd, cx, cy, false, false, cancel)
+                    {
+                        return Outcome::Failed(e);
+                    }
+                }
+                if let Err(e) = crate::input_drive::press_key_chord(hwnd, "ctrl+a", cancel) {
+                    return Outcome::Failed(e);
+                }
+                if let Err(e) = crate::input_drive::type_text_chunked(hwnd, text, cancel) {
+                    return Outcome::Failed(e);
+                }
+                self.finish_mutating_action(before_fp, "typed via SendInput".into(), cancel)
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    fn perform_scroll(
+        &mut self,
+        element_id: u32,
+        direction: Direction,
+        snapshot: &Snapshot,
+        mode: Mode,
+        cancel: &AtomicBool,
+    ) -> Outcome {
+        let Some(el) = snapshot.element(element_id) else {
+            return Outcome::Failed(format!("no element with number {element_id}"));
+        };
+        let hwnd = match crate::uia_worker::pick_target_hwnd(self.target_hwnd) {
+            Ok(h) => {
+                self.target_hwnd = Some(h);
+                h
+            }
+            Err(e) => return Outcome::Failed(e),
+        };
+        let before_fp = snapshot_fingerprint(snapshot);
+
+        // Background/UIA-first: ScrollPattern without moving mouse.
+        match self.uia.scroll(hwnd, &el.key, direction, &self.policy) {
+            Ok(note) => self.finish_mutating_action(before_fp, note, cancel),
+            Err(UiaError::Timeout(msg)) => Outcome::Unknown(msg),
+            Err(UiaError::Failed(msg)) => {
+                if mode != Mode::Drive {
+                    return Outcome::Failed(msg);
+                }
+                let Some((cx, cy)) = rect_center(&el.rect) else {
+                    return Outcome::Failed("element has empty bounds".into());
+                };
+                if let Err(e) = crate::input_drive::scroll_wheel(hwnd, cx, cy, direction, cancel) {
+                    return Outcome::Failed(e);
+                }
+                self.finish_mutating_action(before_fp, "scrolled via mouse wheel".into(), cancel)
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    fn perform_press_keys(&mut self, keys: &str, mode: Mode, cancel: &AtomicBool) -> Outcome {
+        if mode != Mode::Drive {
+            return Outcome::Failed("press_keys requires Drive mode".into());
+        }
+        let hwnd = match crate::uia_worker::pick_target_hwnd(self.target_hwnd) {
+            Ok(h) => {
+                self.target_hwnd = Some(h);
+                h
+            }
+            Err(e) => return Outcome::Failed(e),
+        };
+        match crate::input_drive::press_key_chord(hwnd, keys, cancel) {
+            Ok(()) => {
+                let _ = self.wait_until_settled(cancel);
+                Outcome::Done(format!("pressed {keys}"))
+            }
+            Err(e) => Outcome::Failed(e),
+        }
+    }
+
+    #[cfg(windows)]
+    fn perform_open_app(&mut self, name: &str, cancel: &AtomicBool) -> Outcome {
+        let before: std::collections::HashSet<isize> = crate::uia_worker::enumerate_windows()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|w| w.hwnd)
+            .collect();
+
+        let launched_name = match crate::shell_apps::open_app_by_name(name) {
+            Ok(n) => n,
+            Err(e) => return Outcome::Failed(e),
+        };
+
+        let query_lower = launched_name.to_ascii_lowercase();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if !sleep_interruptible(Duration::from_millis(250), cancel) {
+                return Outcome::Failed("stopped by user".into());
+            }
+            if let Ok(windows) = crate::uia_worker::enumerate_windows() {
+                if let Some(new_win) = windows.iter().find(|w| {
+                    !w.own_window
+                        && !crate::model::is_window_blocked(w, &self.policy)
+                        && !before.contains(&w.hwnd)
+                }) {
+                    self.target_hwnd = Some(new_win.hwnd);
+                    self.last_capture = None;
+                    return Outcome::Done(format!("opened {launched_name} ({})", new_win.app));
+                }
+                if let Some(existing) = windows.iter().find(|w| {
+                    !w.own_window
+                        && !crate::model::is_window_blocked(w, &self.policy)
+                        && (w.title.to_ascii_lowercase().contains(&query_lower)
+                            || w.app.contains(&query_lower))
+                }) {
+                    self.target_hwnd = Some(existing.hwnd);
+                    self.last_capture = None;
+                    let _ = crate::uia_worker::focus_hwnd(existing.hwnd);
+                    return Outcome::Done(format!(
+                        "switched to {launched_name} ({})",
+                        existing.app
+                    ));
+                }
+            }
+        }
+        Outcome::Done(format!("launched {launched_name} (window not yet visible)"))
+    }
+
+    #[cfg(windows)]
+    fn perform_open_url(&mut self, url: &str) -> Outcome {
+        match crate::shell_apps::open_http_url(url) {
+            Ok(()) => Outcome::Done(format!("opened URL {url}")),
+            Err(e) => Outcome::Failed(e),
+        }
+    }
+
+    #[cfg(windows)]
+    fn perform_screenshot(&mut self) -> Outcome {
+        let hwnd = match crate::uia_worker::pick_target_hwnd(self.target_hwnd) {
+            Ok(h) => {
+                self.target_hwnd = Some(h);
+                h
+            }
+            Err(e) => return Outcome::Failed(e),
+        };
+        let info = crate::uia_worker::window_info_for_hwnd(hwnd, 1);
+        if info.own_window || info.elevated || crate::model::is_window_blocked(&info, &self.policy)
+        {
+            return Outcome::Failed("cannot screenshot blocked, elevated, or own window".into());
+        }
+        match crate::wgc_capture::capture_window_png(hwnd) {
+            Ok((png_bytes, meta)) => {
+                self.last_capture = Some(meta);
+                Outcome::Image(png_bytes)
+            }
+            Err(e) => Outcome::Failed(e),
+        }
+    }
+
+    #[cfg(windows)]
+    fn perform_click_point(
+        &mut self,
+        shot_x: i32,
+        shot_y: i32,
+        mode: Mode,
+        cancel: &AtomicBool,
+    ) -> Outcome {
+        if mode != Mode::Drive {
+            return Outcome::Failed("click_point requires Drive mode".into());
+        }
+        let Some(meta) = self.last_capture.as_ref() else {
+            return Outcome::Failed("no screenshot captured yet (call screenshot first)".into());
+        };
+        let (sx, sy) = match meta.to_screen_point(shot_x, shot_y) {
+            Ok(pt) => pt,
+            Err(e) => return Outcome::Failed(e),
+        };
+        let hwnd = match crate::uia_worker::pick_target_hwnd(self.target_hwnd) {
+            Ok(h) => {
+                self.target_hwnd = Some(h);
+                h
+            }
+            Err(e) => return Outcome::Failed(e),
+        };
+        if let Err(e) = crate::input_drive::ensure_foreground_target(hwnd) {
+            return Outcome::Failed(e);
+        }
+        match crate::input_drive::click_at(hwnd, sx, sy, false, false, cancel) {
+            Ok(()) => {
+                let _ = self.wait_until_settled(cancel);
+                Outcome::Done(format!("clicked point ({sx}, {sy})"))
+            }
+            Err(e) => Outcome::Failed(e),
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn non_windows_error(&self, action: &Action, mode: Mode) -> Outcome {
+        match action {
+            Action::PressKeys { .. } | Action::ClickPoint { .. } if mode != Mode::Drive => {
+                Outcome::Failed("action requires Drive mode".into())
+            }
+            Action::Click { right: true, .. } | Action::Click { double: true, .. }
+                if mode != Mode::Drive =>
+            {
+                Outcome::Failed("right/double click requires Drive mode".into())
+            }
+            _ => Outcome::Failed(format!("{action:?} is only supported on Windows")),
+        }
+    }
 }
 
 impl Drop for WindowsBackend {
@@ -332,10 +761,36 @@ impl Backend for WindowsBackend {
             Action::PointAt { element, label } => {
                 self.perform_point_at(*element, label, snapshot, mode, cancel)
             }
-            _ => Outcome::Failed(
-                "action is disabled in Step 4 (read-only M1/M2 build; no SendInput or UIA writes)"
-                    .into(),
-            ),
+            #[cfg(windows)]
+            Action::Click {
+                element,
+                right,
+                double,
+            } => self.perform_click(*element, *right, *double, snapshot, mode, cancel),
+            #[cfg(windows)]
+            Action::SetText { element, text } => {
+                self.perform_set_text(*element, text, snapshot, mode, cancel)
+            }
+            #[cfg(windows)]
+            Action::Scroll { element, direction } => {
+                self.perform_scroll(*element, *direction, snapshot, mode, cancel)
+            }
+            #[cfg(windows)]
+            Action::PressKeys { keys } => self.perform_press_keys(keys, mode, cancel),
+            #[cfg(windows)]
+            Action::OpenApp { name } => self.perform_open_app(name, cancel),
+            #[cfg(windows)]
+            Action::OpenUrl { url } => self.perform_open_url(url),
+            #[cfg(windows)]
+            Action::Screenshot => self.perform_screenshot(),
+            #[cfg(windows)]
+            Action::ClickPoint { x, y } => self.perform_click_point(*x, *y, mode, cancel),
+            #[cfg(not(windows))]
+            other => self.non_windows_error(other, mode),
+            #[cfg(windows)]
+            Action::AskUser { .. } | Action::Finish { .. } => {
+                Outcome::Failed("handled by engine::run".into())
+            }
         }
     }
 }
@@ -348,7 +803,7 @@ mod tests {
     use exec_core::types::Element;
 
     #[test]
-    fn windows_backend_blocks_write_actions_in_step_4() {
+    fn windows_backend_enforces_drive_mode_gates_and_clean_non_windows_errors() {
         let mut backend = WindowsBackend::new();
         let snap = Snapshot {
             app: "notepad.exe".into(),
@@ -371,6 +826,43 @@ mod tests {
         };
         let cancel = AtomicBool::new(false);
 
+        // PressKeys, ClickPoint, and right/double clicks must require Drive mode.
+        assert!(matches!(
+            backend.perform(
+                &Action::PressKeys {
+                    keys: "ctrl+s".into()
+                },
+                &snap,
+                Mode::Background,
+                &cancel
+            ),
+            Outcome::Failed(ref m) if m.contains("Drive mode")
+        ));
+        assert!(matches!(
+            backend.perform(
+                &Action::ClickPoint { x: 20, y: 30 },
+                &snap,
+                Mode::Background,
+                &cancel
+            ),
+            Outcome::Failed(ref m) if m.contains("Drive mode")
+        ));
+        assert!(matches!(
+            backend.perform(
+                &Action::Click {
+                    element: 1,
+                    right: true,
+                    double: false
+                },
+                &snap,
+                Mode::Background,
+                &cancel
+            ),
+            Outcome::Failed(ref m) if m.contains("Drive mode")
+        ));
+
+        // On Linux, Windows-only actions fail cleanly (never panic or fake success).
+        #[cfg(not(windows))]
         for action in [
             Action::Click {
                 element: 1,
@@ -381,10 +873,10 @@ mod tests {
                 element: 1,
                 text: "hi".into(),
             },
-            Action::PressKeys {
-                keys: "ctrl+s".into(),
+            Action::Scroll {
+                element: 1,
+                direction: Direction::Down,
             },
-            Action::ClickPoint { x: 20, y: 30 },
             Action::OpenApp {
                 name: "notepad".into(),
             },
@@ -393,12 +885,21 @@ mod tests {
             },
             Action::Screenshot,
         ] {
-            let outcome = backend.perform(&action, &snap, Mode::Drive, &cancel);
             assert!(
-                matches!(outcome, Outcome::Failed(ref msg) if msg.contains("disabled in Step 4")),
-                "expected Step 4 block for {action:?}, got {outcome:?}"
+                matches!(
+                    backend.perform(&action, &snap, Mode::Drive, &cancel),
+                    Outcome::Failed(_)
+                ),
+                "expected clean Failed on non-Windows for {action:?}"
             );
         }
+    }
+
+    #[test]
+    fn settle_helper_and_capture_meta_initialized() {
+        let backend = WindowsBackend::new();
+        assert_eq!(backend.target_hwnd(), None);
+        assert!(backend.last_capture_meta().is_none());
     }
 
     struct FakeGuideBackend {

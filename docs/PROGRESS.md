@@ -300,3 +300,49 @@ Ran Trail of Bits `rust-review` Phase A scans + manual deep audit across `crates
 - **Proactive Example Fix (`crates/windows-backend/examples/safety_test_app.rs`):** Fixed lurking `E0605` non-primitive cast on `hbrBackground` (`(COLOR_WINDOW.0 + 1) as isize as *mut core::ffi::c_void`, since `SYS_COLOR_INDEX.0` is `i32`).
 - **Full `#[cfg(windows)]` Audit:** Verified all 16 `windows = "0.101.0"` feature flags, every `use windows::Win32::...` symbol, every raw pointer cast, and `IUIAutomationElement` cached-property method signatures directly against unpacked `windows-0.101.0` source.
 - **Verification (Linux Host):** `cargo fmt --all -- --check` PASS, `cargo clippy --workspace --all-targets -- -D warnings` PASS (0 warnings), `cargo test --workspace` PASS (`54 passed; 0 failed`), `npx tsc --noEmit` PASS, `npm run build` PASS (`211ms`).
+
+---
+
+## Step 6 — Background UIA Actions, Drive `SendInput` & WGC Screenshots (Spec M4–M6)
+**Status:** PASS on Linux host (`61/61` workspace tests, clippy/fmt/tsc/build green; all new Win32/WinRT/COM APIs and features verified directly against unpacked `windows-0.101.0` source). Windows MSVC CI build and runtime M4–M6 verification pending push & Windows run.
+
+### Completed
+- **Dependencies (`crates/windows-backend/Cargo.toml`):**
+  - Added pure-Rust `png = "0.18.1"` via `cargo add`.
+  - Added minimal verified `windows = "0.101.0"` features under `[target.'cfg(windows)'.dependencies]`: `Graphics_Capture`, `Graphics_DirectX`, `Graphics_DirectX_Direct3D11`, `Win32_Graphics_Direct3D`, `Win32_Graphics_Direct3D11`, `Win32_Graphics_Dxgi`, `Win32_Graphics_Dxgi_Common`, `Win32_System_WinRT`, `Win32_System_WinRT_Direct3D11`, `Win32_System_WinRT_Graphics_Capture`, `Win32_UI_Shell`.
+- **Cross-Platform Helpers & Math (`crates/windows-backend/src/input_math.rs`):**
+  - `CaptureMeta` (proportional downscale capped at `1280 px` wide, never upscales; exact `to_screen_point` inverse mapping across 100%/150% DPI & negative multi-monitor offsets).
+  - `downscale_bgra_to_rgba` (handles D3D11 `RowPitch` padding, box-averaged downscale, swaps BGRA→opaque RGBA) and `encode_rgba_png` (`png 0.18.1`).
+  - `interpolate_mouse_path` (smooth ease-in-out visible cursor trajectory landing exactly on target).
+  - `parse_key_chord` (supports modifiers, navigation/extended keys, F1–F12, alphanumeric/punctuation; blocks `win` shortcuts as defense-in-depth).
+  - `HeldInputTracker` (LIFO release order for RAII `Drop` guard).
+  - `split_typing_chunks` (20-char Unicode chunks + `\r\n`/`\n`/`\r` → `Shift+Enter`).
+  - `is_safe_app_query`, `is_safe_aumid`, `is_safe_http_url`, and `match_start_menu_app` (exact → prefix → substring; rejects raw paths, flags, shell metachars, and blocked shell apps).
+- **Phase 1 — M4 UIA Actions & Safe Utilities (`uia_worker.rs`, `shell_apps.rs`, `backend.rs`):**
+  - Extended dedicated COM MTA worker (`3s` timeout, abandon wedged thread → `Outcome::Unknown`, never auto-retry) with `invoke` (`InvokePattern` → `TogglePattern` → `SelectionItemPattern` → `ExpandCollapsePattern`), `set_value` (`ValuePattern::SetValue`, password fail-closed), `scroll` (`ScrollPattern`), `focus_element`, and `hit_test` (`WindowFromPoint` + `ElementFromPoint` + `ControlViewWalker` ancestor check).
+  - Added `shell_apps.rs`: enumerates `FOLDERID_AppsFolder` AUMIDs plus `FOLDERID_CommonPrograms` / `FOLDERID_Programs` `.lnk` shortcuts, launches via `ShellExecuteW` with zero arguments (never passes strings to `cmd`/`powershell`/`CreateProcess`), and opens policy-approved `http://`/`https://` URLs.
+  - Added `wait_for` (300 ms poll, max 30 s, cancel-checked) and post-action settle (unchanged fingerprint for 300 ms, max 3 s), returning `Outcome::NoChange` only for `click`, `set_text`, and `scroll`.
+- **Phase 2 — M5 Drive `SendInput` Engine (`input_drive.rs`, `backend.rs`):**
+  - Stamps every synthetic mouse/keyboard `INPUT` with `dwExtraInfo = OVR1D3_EXTRA_INFO` so `WH_KEYBOARD_LL`/`WH_MOUSE_LL` hooks never mistake 0VR1D3's actions for human takeover.
+  - Smooth virtual-desktop cursor movement (`MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK`, ~150 ms) checking `cancel`, `paused`, and foreground target along the path.
+  - Foreground check before every `Drive` input + UIA hit-test returning `Outcome::Failed("covered")` if occluded.
+  - Waits for physical `Ctrl`/`Alt`/`Shift`/`Win` release via `GetAsyncKeyState`, types in 20-char `KEYEVENTF_UNICODE` chunks (`\n` → `Shift+Enter`), implements `press_keys` chord execution, and wraps every held key/mouse button in an RAII `InputGuard` (`Drop` releases LIFO).
+- **Phase 3 — M6 WGC `screenshot` & `click_point` (`wgc_capture.rs`, `backend.rs`):**
+  - Single-window Windows Graphics Capture on a dedicated WinRT MTA thread (`CreateForWindow` + D3D11 hardware/WARP fallback + staging texture `CopyResource`/`Map` + pure-Rust PNG <= 1280 px wide). Never captures full desktop; 0VR1D3 windows remain excluded via `WDA_EXCLUDEFROMCAPTURE`.
+  - Stores `CaptureMeta` on `WindowsBackend` and maps `click_point(x, y)` back to physical virtual-desktop coordinates in `Mode::Drive`.
+- **Phase 4 — Tauri App, Command Bar, Examples & CI:**
+  - Enabled `Mode::Background` and `Mode::Drive` in `src-tauri/src/lib.rs` and `src/components/CommandBarWindow.tsx` (highlighting `Drive` mode with `#FF7A45` border, status dot, and segmented pill per `docs/specs/interface.md`).
+  - Added 3 standalone Windows verification examples: `crates/windows-backend/examples/m4_bg_test.rs`, `m5_drive_test.rs`, and `m6_paint_test.rs`.
+  - Updated `.github/workflows/ci.yml` (`windows-build`) to upload `m4_bg_test.exe`, `m5_drive_test.exe`, and `m6_paint_test.exe` in `ovr1d3-windows-x86_64`.
+
+### Verification Summary (Linux Host — Fedora 45)
+- `cargo fmt --all -- --check`: **PASS** (exit 0)
+- `cargo clippy --workspace --all-targets -- -D warnings`: **PASS** (`No issues found`)
+- `cargo test --workspace`: **PASS** (`61 passed` across 9 suites, 0 failed)
+  - New tests (7): 6 in `input_math.rs` (100%/150% DPI & negative-monitor screenshot/click_point math, BGRA downscale & PNG encoding, smooth mouse path interpolation, key chord parser & LIFO `HeldInputTracker`, 20-char chunked typing & newline→`Shift+Enter`, Start Menu matcher shell/arg rejection + URL/AUMID validation) + 1 in `backend.rs` (`settle_helper_and_capture_meta_initialized`), plus updated `windows_backend_enforces_drive_mode_gates_and_clean_non_windows_errors`.
+- `npx tsc --noEmit`: **PASS** (`No errors found`)
+- `npm run build`: **PASS** (`vite v8.4.6` built in 225ms; `dist/assets/index-CcoUKxak.js 361.68 kB`)
+
+### Open Issues / Next Milestone
+- Windows MSVC compilation and physical M4–M6 runtime tests (`m4_bg_test.exe` against `safety_test_app.exe`, `m5_drive_test.exe` on Notepad + `Esc ×2` stress test, `m6_paint_test.exe` on Paint + inspecting `ovr1d3_m6_paint.png`) await push + CI artifact run on Windows.
+- Next milestone after Step 6 passes on Windows: **Step 7** — End-to-end Planner (Spec M7).
