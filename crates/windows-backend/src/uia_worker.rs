@@ -556,11 +556,12 @@ fn observe_on_mta_thread(
     let walker: IUIAutomationTreeWalker = unsafe { automation.ControlViewWalker() }
         .map_err(|e| format!("UIA ControlViewWalker failed: {e}"))?;
 
+    let mut priority_queue: VecDeque<IUIAutomationElement> = VecDeque::new();
     let mut queue: VecDeque<IUIAutomationElement> = VecDeque::new();
     queue.push_back(root);
     let mut visited: usize = 0;
 
-    while let Some(node) = queue.pop_front() {
+    while let Some(node) = priority_queue.pop_front().or_else(|| queue.pop_front()) {
         if snap.elements.len() >= MAX_ELEMENTS || visited >= MAX_WALK_NODES {
             break;
         }
@@ -577,10 +578,12 @@ fn observe_on_mta_thread(
             .map(rect_from_win32)
             .unwrap_or_default();
 
+        let mut is_modal_or_menu = false;
         if rect.w > 0 && rect.h > 0 && visited > 1 {
             let ct_id = unsafe { node.CurrentControlType() }
                 .map(|c| c.0)
                 .unwrap_or(0);
+            is_modal_or_menu = matches!(ct_id, 50009 | 50032); // UIA Menu / Window (dialog/popup)
             let role = control_type_to_role(ct_id);
             let is_password = unsafe { node.CurrentIsPassword() }
                 .map(BOOL::as_bool)
@@ -621,12 +624,19 @@ fn observe_on_mta_thread(
         }
 
         let mut child_opt = unsafe { walker.GetFirstChildElement(&node) }.ok();
+        let mut pending = priority_queue.len() + queue.len();
+        let target_queue = if is_modal_or_menu {
+            &mut priority_queue
+        } else {
+            &mut queue
+        };
         while let Some(child) = child_opt {
-            if visited + queue.len() >= MAX_WALK_NODES {
+            if visited + pending >= MAX_WALK_NODES {
                 break;
             }
             let next = unsafe { walker.GetNextSiblingElement(&child) }.ok();
-            queue.push_back(child);
+            target_queue.push_back(child);
+            pending += 1;
             child_opt = next;
         }
     }

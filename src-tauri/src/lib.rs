@@ -5,7 +5,7 @@
 //! in `SecretStore` (Windows Credential Manager on Windows, session memory on Linux)
 //! and are never returned to the frontend.
 
-use exec_core::engine::{self, Human, TaskResult};
+use exec_core::engine::{self, Human, StepMetrics, TaskResult};
 use exec_core::policy::Config as PolicyConfig;
 use exec_core::types::Mode;
 use planner::{ApiKey, Connector, ModelInfo, MultiProviderPlanner, Provider, ProviderTarget};
@@ -69,6 +69,7 @@ pub struct TaskUpdate {
     pub previous_step: Option<String>,
     pub active_step: String,
     pub summary: String,
+    pub metrics: Option<StepMetrics>,
 }
 
 /// Shared Tauri-managed application state.
@@ -81,15 +82,16 @@ pub struct AppState {
 }
 
 impl AppState {
-    fn new() -> Self {
-        let connector = Connector::new().expect("failed to initialize HTTP model connector");
-        Self {
+    fn new() -> Result<Self, String> {
+        let connector = Connector::new()
+            .map_err(|e| format!("failed to initialize HTTP model connector: {e}"))?;
+        Ok(Self {
             secrets: windows_backend::default_store(),
             connector,
             prefs: Mutex::new(SessionPrefs::default()),
             task_cancel: Arc::new(AtomicBool::new(false)),
             task_running: Arc::new(AtomicBool::new(false)),
-        }
+        })
     }
 
     fn snapshot(&self) -> Result<AppConfigSnapshot, String> {
@@ -294,13 +296,36 @@ fn position_command_bar(app: &AppHandle, win: &tauri::WebviewWindow) {
 
 #[cfg(windows)]
 fn exclude_window_from_capture(win: &tauri::WebviewWindow) {
-    if let Ok(hwnd) = win.hwnd() {
-        let _ = windows_backend::set_window_exclude_from_capture(hwnd.0 as isize);
+    match win.hwnd() {
+        Ok(hwnd) => {
+            if let Err(err) = windows_backend::set_window_exclude_from_capture(hwnd.0 as isize) {
+                eprintln!(
+                    "[0VR1D3] WDA_EXCLUDEFROMCAPTURE failed for {}: {err}",
+                    win.label()
+                );
+            }
+        }
+        Err(err) => {
+            eprintln!("[0VR1D3] hwnd() failed for {}: {err}", win.label());
+        }
     }
 }
 
 #[cfg(not(windows))]
 fn exclude_window_from_capture(_win: &tauri::WebviewWindow) {}
+
+fn focus_existing_window(win: &tauri::WebviewWindow) {
+    exclude_window_from_capture(win);
+    if let Err(err) = win.unminimize() {
+        eprintln!("[0VR1D3] unminimize() failed for {}: {err}", win.label());
+    }
+    if let Err(err) = win.show() {
+        eprintln!("[0VR1D3] show() failed for {}: {err}", win.label());
+    }
+    if let Err(err) = win.set_focus() {
+        eprintln!("[0VR1D3] set_focus() failed for {}: {err}", win.label());
+    }
+}
 
 struct RunningGuard(Arc<AtomicBool>);
 impl Drop for RunningGuard {
@@ -314,6 +339,7 @@ struct TauriHuman {
     mode: Mode,
     previous_step: Option<String>,
     active_step: String,
+    last_metrics: Option<StepMetrics>,
 }
 
 impl TauriHuman {
@@ -323,6 +349,7 @@ impl TauriHuman {
             mode,
             previous_step: None,
             active_step: "Reading active window...".into(),
+            last_metrics: None,
         }
     }
 
@@ -335,6 +362,7 @@ impl TauriHuman {
                 previous_step: self.previous_step.clone(),
                 active_step: self.active_step.clone(),
                 summary: summary.to_string(),
+                metrics: self.last_metrics,
             },
         );
     }
@@ -359,6 +387,11 @@ impl Human for TauriHuman {
     fn notify(&mut self, line: &str) {
         self.previous_step = Some(self.active_step.clone());
         self.active_step = line.to_string();
+        self.emit("running", "");
+    }
+
+    fn on_step_metrics(&mut self, metrics: StepMetrics) {
+        self.last_metrics = Some(metrics);
         self.emit("running", "");
     }
 }
@@ -423,6 +456,8 @@ fn start_task(
     state.task_cancel.store(false, Ordering::SeqCst);
     let cancel = Arc::clone(&state.task_cancel);
     let running = Arc::clone(&state.task_running);
+    // Reuse the shared reqwest::Client / TLS connection pool across commands.
+    let connector = state.connector.clone();
 
     let spawn_res = thread::Builder::new()
         .name("ovr1d3-engine".into())
@@ -431,14 +466,6 @@ fn start_task(
             let mut human = TauriHuman::new(app.clone(), mode);
             human.emit("running", &format!("Starting {mode:?} task..."));
 
-            let connector = match Connector::new() {
-                Ok(c) => c,
-                Err(e) => {
-                    human.active_step = "Planner initialization failed".into();
-                    human.emit("failed", &e.to_string());
-                    return;
-                }
-            };
             let mut planner =
                 match MultiProviderPlanner::new(connector, primary_target, backup_target) {
                     Ok(p) => p,
@@ -490,72 +517,41 @@ fn stop_task(state: State<'_, AppState>) {
     state.task_cancel.store(true, Ordering::SeqCst);
 }
 
-#[tauri::command]
-fn open_command_bar(app: AppHandle) -> Result<(), String> {
+fn ensure_command_bar(app: &AppHandle) -> Result<(), String> {
     if let Some(win) = app.get_webview_window(COMMAND_BAR_LABEL) {
-        exclude_window_from_capture(&win);
-        let _ = win.show();
-        let _ = win.set_focus();
+        focus_existing_window(&win);
         return Ok(());
     }
-    let win = WebviewWindowBuilder::new(
-        &app,
-        COMMAND_BAR_LABEL,
-        WebviewUrl::App("index.html".into()),
-    )
-    .title("0VR1D3 Command Bar")
-    .inner_size(COMMAND_BAR_WIDTH, COMMAND_BAR_MIN_HEIGHT)
-    .resizable(false)
-    .decorations(false)
-    .transparent(true)
-    .always_on_top(true)
-    .skip_taskbar(true)
-    .shadow(false)
-    .build()
-    .map_err(|e| format!("failed to open command bar: {e}"))?;
+    let win =
+        WebviewWindowBuilder::new(app, COMMAND_BAR_LABEL, WebviewUrl::App("index.html".into()))
+            .title("0VR1D3 Command Bar")
+            .inner_size(COMMAND_BAR_WIDTH, COMMAND_BAR_MIN_HEIGHT)
+            .resizable(false)
+            .decorations(false)
+            .transparent(true)
+            .always_on_top(true)
+            .skip_taskbar(true)
+            .shadow(false)
+            .build()
+            .map_err(|e| {
+                let msg = format!("failed to open command bar: {e}");
+                eprintln!("[0VR1D3] {msg}");
+                msg
+            })?;
     exclude_window_from_capture(&win);
-    position_command_bar(&app, &win);
-    let _ = win.set_focus();
-    Ok(())
-}
-
-#[tauri::command]
-fn toggle_command_bar(app: AppHandle) -> Result<(), String> {
-    if let Some(win) = app.get_webview_window(COMMAND_BAR_LABEL) {
-        let _ = win.close();
-        return Ok(());
-    }
-    open_command_bar(app)
-}
-
-#[tauri::command]
-fn close_command_bar(app: AppHandle) -> Result<(), String> {
-    if let Some(win) = app.get_webview_window(COMMAND_BAR_LABEL) {
-        win.close()
-            .map_err(|e| format!("failed to close command bar: {e}"))?;
+    position_command_bar(app, &win);
+    if let Err(err) = win.set_focus() {
+        eprintln!("[0VR1D3] set_focus() failed for {COMMAND_BAR_LABEL}: {err}");
     }
     Ok(())
 }
 
-#[tauri::command]
-fn resize_command_bar(app: AppHandle, height: f64) -> Result<(), String> {
-    if let Some(win) = app.get_webview_window(COMMAND_BAR_LABEL) {
-        let clamped = height.clamp(COMMAND_BAR_MIN_HEIGHT, COMMAND_BAR_MAX_HEIGHT);
-        win.set_size(LogicalSize::new(COMMAND_BAR_WIDTH, clamped))
-            .map_err(|e| format!("failed to resize command bar: {e}"))?;
-    }
-    Ok(())
-}
-
-#[tauri::command]
-fn open_settings(app: AppHandle) -> Result<(), String> {
+fn ensure_settings(app: &AppHandle) -> Result<(), String> {
     if let Some(win) = app.get_webview_window(SETTINGS_LABEL) {
-        exclude_window_from_capture(&win);
-        let _ = win.show();
-        let _ = win.set_focus();
+        focus_existing_window(&win);
         return Ok(());
     }
-    let win = WebviewWindowBuilder::new(&app, SETTINGS_LABEL, WebviewUrl::App("index.html".into()))
+    let win = WebviewWindowBuilder::new(app, SETTINGS_LABEL, WebviewUrl::App("index.html".into()))
         .title("0VR1D3 Settings")
         .inner_size(760.0, 580.0)
         .min_inner_size(640.0, 480.0)
@@ -563,17 +559,77 @@ fn open_settings(app: AppHandle) -> Result<(), String> {
         .decorations(true)
         .center()
         .build()
-        .map_err(|e| format!("failed to open settings: {e}"))?;
+        .map_err(|e| {
+            let msg = format!("failed to open settings: {e}");
+            eprintln!("[0VR1D3] {msg}");
+            msg
+        })?;
     exclude_window_from_capture(&win);
-    let _ = win.set_focus();
+    if let Err(err) = win.set_focus() {
+        eprintln!("[0VR1D3] set_focus() failed for {SETTINGS_LABEL}: {err}");
+    }
+    Ok(())
+}
+
+/// Async command avoids Windows WebView2 deadlocks when building a window from an IPC call.
+#[tauri::command]
+async fn open_command_bar(app: AppHandle) -> Result<(), String> {
+    ensure_command_bar(&app)
+}
+
+#[tauri::command]
+async fn toggle_command_bar(app: AppHandle) -> Result<(), String> {
+    if let Some(win) = app.get_webview_window(COMMAND_BAR_LABEL) {
+        win.close().map_err(|e| {
+            let msg = format!("failed to close command bar: {e}");
+            eprintln!("[0VR1D3] {msg}");
+            msg
+        })?;
+        return Ok(());
+    }
+    ensure_command_bar(&app)
+}
+
+#[tauri::command]
+async fn close_command_bar(app: AppHandle) -> Result<(), String> {
+    if let Some(win) = app.get_webview_window(COMMAND_BAR_LABEL) {
+        win.close().map_err(|e| {
+            let msg = format!("failed to close command bar: {e}");
+            eprintln!("[0VR1D3] {msg}");
+            msg
+        })?;
+    }
     Ok(())
 }
 
 #[tauri::command]
-fn close_settings(app: AppHandle) -> Result<(), String> {
+async fn resize_command_bar(app: AppHandle, height: f64) -> Result<(), String> {
+    if let Some(win) = app.get_webview_window(COMMAND_BAR_LABEL) {
+        let clamped = height.clamp(COMMAND_BAR_MIN_HEIGHT, COMMAND_BAR_MAX_HEIGHT);
+        win.set_size(LogicalSize::new(COMMAND_BAR_WIDTH, clamped))
+            .map_err(|e| {
+                let msg = format!("failed to resize command bar: {e}");
+                eprintln!("[0VR1D3] {msg}");
+                msg
+            })?;
+    }
+    Ok(())
+}
+
+/// Async command avoids Windows WebView2 deadlocks when building a window from an IPC call.
+#[tauri::command]
+async fn open_settings(app: AppHandle) -> Result<(), String> {
+    ensure_settings(&app)
+}
+
+#[tauri::command]
+async fn close_settings(app: AppHandle) -> Result<(), String> {
     if let Some(win) = app.get_webview_window(SETTINGS_LABEL) {
-        win.close()
-            .map_err(|e| format!("failed to close settings: {e}"))?;
+        win.close().map_err(|e| {
+            let msg = format!("failed to close settings: {e}");
+            eprintln!("[0VR1D3] {msg}");
+            msg
+        })?;
     }
     Ok(())
 }
@@ -593,17 +649,33 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     let mut builder = TrayIconBuilder::new()
         .menu(&menu)
         .tooltip("0VR1D3")
-        .on_menu_event(|app, event| match event.id().as_ref() {
-            "toggle_bar" => {
-                let _ = toggle_command_bar(app.clone());
+        .on_menu_event(|app, event| {
+            let handle = app.clone();
+            match event.id().as_ref() {
+                "toggle_bar" => {
+                    tauri::async_runtime::spawn(async move {
+                        let res = if let Some(win) = handle.get_webview_window(COMMAND_BAR_LABEL) {
+                            win.close().map_err(|e| e.to_string())
+                        } else {
+                            ensure_command_bar(&handle)
+                        };
+                        if let Err(err) = res {
+                            eprintln!("[0VR1D3] tray toggle_bar failed: {err}");
+                        }
+                    });
+                }
+                "open_settings" => {
+                    tauri::async_runtime::spawn(async move {
+                        if let Err(err) = ensure_settings(&handle) {
+                            eprintln!("[0VR1D3] tray open_settings failed: {err}");
+                        }
+                    });
+                }
+                "quit" => {
+                    app.exit(0);
+                }
+                _ => {}
             }
-            "open_settings" => {
-                let _ = open_settings(app.clone());
-            }
-            "quit" => {
-                app.exit(0);
-            }
-            _ => {}
         });
 
     if let Some(icon) = app.default_window_icon().cloned() {
@@ -617,14 +689,23 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     windows_backend::enable_per_monitor_dpi_aware();
-    tauri::Builder::default()
-        .manage(AppState::new())
+    let app_state = match AppState::new() {
+        Ok(state) => state,
+        Err(err) => {
+            eprintln!("[0VR1D3] fatal initialization error: {err}");
+            return;
+        }
+    };
+    let builder_res = tauri::Builder::default()
+        .manage(app_state)
         .setup(|app| {
             if let Some(orb) = app.get_webview_window(ORB_WINDOW_LABEL) {
                 exclude_window_from_capture(&orb);
             }
             // Best-effort tray setup so headless/minimal Linux sessions still open OrbWindow.
-            let _ = setup_tray(app.handle());
+            if let Err(err) = setup_tray(app.handle()) {
+                eprintln!("[0VR1D3] tray setup skipped: {err}");
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -647,6 +728,8 @@ pub fn run() {
             open_settings,
             close_settings,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running 0VR1D3");
+        .run(tauri::generate_context!());
+    if let Err(err) = builder_res {
+        eprintln!("[0VR1D3] error while running 0VR1D3: {err}");
+    }
 }

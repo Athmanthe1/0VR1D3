@@ -173,8 +173,8 @@ impl Human for Once {
 fn nothing_runs_if_the_button_changed_during_approval() {
     let before = screen("outlook.exe", vec![el(1, "button", "Send")]);
     let after = screen("outlook.exe", vec![el(1, "button", "Delete")]);
-    // first read is for the outline, then the planning read, then the re-read
-    let mut b = Fake::new(vec![before.clone(), before, after]);
+    // first read is the planning read, then the re-read after approval
+    let mut b = Fake::new(vec![before, after]);
     let mut p = Always(click(1), vec![]);
     run(
         "g",
@@ -276,7 +276,7 @@ fn retarget_rejects_element_that_became_password() {
     assert!(retarget(&set_text, &password, &normal).is_none());
 
     // PointAt is allowed by policy::check even on password fields, so only retarget() stops it.
-    let mut b = Fake::new(vec![normal.clone(), normal, password]);
+    let mut b = Fake::new(vec![normal, password]);
     let mut p = Seq(
         vec![
             Action::PointAt {
@@ -319,4 +319,99 @@ fn unapproved_ask_after_reread_is_blocked() {
         Some(format!("BLOCKED (elevated): {what}"))
     );
     assert_eq!(check_after_reread(Verdict::Allow, false, what), None);
+}
+
+#[test]
+fn turn_one_skips_outline_and_emits_step_metrics() {
+    struct CountingPlanner {
+        outline_calls: usize,
+        next_calls: usize,
+        actions: std::collections::VecDeque<Action>,
+    }
+    impl Planner for CountingPlanner {
+        fn outline(&mut self, _goal: &str, _screen: &Snapshot) -> Vec<String> {
+            self.outline_calls += 1;
+            vec!["unused".into()]
+        }
+        fn next_action(&mut self, _turn: &Turn) -> Result<Action, String> {
+            self.next_calls += 1;
+            self.actions
+                .pop_front()
+                .ok_or_else(|| "no more actions".into())
+        }
+    }
+    struct MetricsHuman {
+        metrics: Vec<StepMetrics>,
+    }
+    impl Human for MetricsHuman {
+        fn approve(&mut self, _: &str, _: &str) -> bool {
+            false
+        }
+        fn ask(&mut self, _: &str) -> Option<String> {
+            None
+        }
+        fn notify(&mut self, _: &str) {}
+        fn on_step_metrics(&mut self, m: StepMetrics) {
+            self.metrics.push(m);
+        }
+    }
+
+    // DryRun: exactly 1 observe, 0 outline calls, 1 next_action call, 1 metrics event.
+    let mut dry_backend = Fake::new(vec![screen("notepad.exe", vec![el(1, "menuitem", "File")])]);
+    let mut dry_planner = CountingPlanner {
+        outline_calls: 0,
+        next_calls: 0,
+        actions: [click(1)].into(),
+    };
+    let mut dry_human = MetricsHuman { metrics: vec![] };
+    let dry_res = run(
+        "open File menu",
+        Mode::DryRun,
+        &mut dry_backend,
+        &mut dry_planner,
+        &mut dry_human,
+        &Config::default(),
+        &AtomicBool::new(false),
+    );
+    assert!(matches!(dry_res, TaskResult::Done(ref s) if s.starts_with("would ")));
+    assert_eq!(dry_backend.reads, 1);
+    assert_eq!(dry_planner.outline_calls, 0);
+    assert_eq!(dry_planner.next_calls, 1);
+    assert!(dry_backend.done.is_empty());
+    assert_eq!(dry_human.metrics.len(), 1);
+    assert_eq!(dry_human.metrics[0].step, 1);
+
+    // 1-step Guide: 1 planning observe + 1 re-read observe, 0 outline calls, 1 PointAt performed.
+    let mut guide_backend = Fake::new(vec![screen("notepad.exe", vec![el(1, "menuitem", "File")])]);
+    let mut guide_planner = CountingPlanner {
+        outline_calls: 0,
+        next_calls: 0,
+        actions: [
+            Action::PointAt {
+                element: 1,
+                label: "Click File".into(),
+            },
+            Action::Finish {
+                success: true,
+                summary: "guided".into(),
+            },
+        ]
+        .into(),
+    };
+    let mut guide_human = MetricsHuman { metrics: vec![] };
+    let guide_res = run(
+        "open File menu",
+        Mode::Guide,
+        &mut guide_backend,
+        &mut guide_planner,
+        &mut guide_human,
+        &Config::default(),
+        &AtomicBool::new(false),
+    );
+    assert_eq!(guide_res, TaskResult::Done("guided".into()));
+    assert_eq!(guide_planner.outline_calls, 0);
+    assert_eq!(guide_planner.next_calls, 2);
+    assert_eq!(guide_backend.reads, 3); // 1 plan + 1 reread for PointAt + 1 plan for Finish
+    assert_eq!(guide_backend.done.len(), 1);
+    assert_eq!(guide_human.metrics.len(), 2);
 }

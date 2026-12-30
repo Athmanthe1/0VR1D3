@@ -126,20 +126,41 @@ pub fn sanitize_element(mut el: Element) -> Element {
     el
 }
 
-/// Enforce element count cap, password redaction, and sequential 1-based IDs on a snapshot.
+/// Enforce element count cap, consecutive static-text deduplication, password redaction,
+/// and sequential 1-based IDs on a snapshot.
 pub fn finalize_snapshot(mut snap: Snapshot) -> Snapshot {
     snap.app = snap.app.to_ascii_lowercase();
-    snap.elements.truncate(MAX_ELEMENTS);
-    snap.elements = snap
-        .elements
-        .into_iter()
-        .enumerate()
-        .map(|(idx, el)| {
-            let mut clean = sanitize_element(el);
-            clean.id = (idx + 1) as u32;
-            clean
-        })
-        .collect();
+    let mut cleaned: Vec<Element> = Vec::with_capacity(snap.elements.len().min(MAX_ELEMENTS));
+    for el in snap.elements {
+        if cleaned.len() >= MAX_ELEMENTS {
+            break;
+        }
+        let mut item = sanitize_element(el);
+        // Drop non-interactive unnamed/valueless wrapper nodes if any slipped through.
+        if !should_keep_element(
+            &item.role,
+            &item.name,
+            item.value.as_deref(),
+            item.is_password,
+        ) {
+            continue;
+        }
+        // Deduplicate identical consecutive static text elements (A11y-Compressor noise reduction).
+        if item.role == "text" && !item.is_password {
+            if let Some(prev) = cleaned.last() {
+                if prev.role == "text"
+                    && !prev.is_password
+                    && prev.name == item.name
+                    && prev.value == item.value
+                {
+                    continue;
+                }
+            }
+        }
+        item.id = (cleaned.len() + 1) as u32;
+        cleaned.push(item);
+    }
+    snap.elements = cleaned;
     snap
 }
 
@@ -233,11 +254,13 @@ pub fn should_keep_element(role: &str, name: &str, value: Option<&str>, is_passw
         | "document" | "dataitem" | "headeritem" | "calendar" => true,
         // Keep short visible text labels when they have content.
         "text" => has_name || has_value,
-        // Skip structural containers unless they carry a meaningful name and are not generic panes.
+        // Skip structural containers completely to keep UIA snapshots crisp.
         "window" | "pane" | "group" | "toolbar" | "menubar" | "menu" | "list" | "tree" | "tab"
         | "datagrid" | "table" | "header" | "statusbar" | "titlebar" | "scrollbar"
         | "separator" | "tooltip" => false,
-        _ => has_name,
+        // Drop unnamed/valueless custom wrappers and decorative images.
+        "custom" | "image" => has_name || has_value,
+        _ => has_name || has_value,
     }
 }
 
@@ -595,5 +618,93 @@ mod tests {
         assert!(!snapshot_contains_text(&a, "goodbye"));
         b.elements[0].value = Some("hello world".into());
         assert_ne!(snapshot_fingerprint(&a), snapshot_fingerprint(&b));
+    }
+
+    #[test]
+    fn finalize_snapshot_prunes_unnamed_wrappers_and_dedups_static_text() {
+        let snap = finalize_snapshot(Snapshot {
+            app: "notepad.exe".into(),
+            title: "Test".into(),
+            elevated: false,
+            own_window: false,
+            elements: vec![
+                Element {
+                    id: 1,
+                    key: "k1".into(),
+                    role: "pane".into(),
+                    name: String::new(),
+                    value: None,
+                    enabled: true,
+                    is_password: false,
+                    rect: Rect::default(),
+                },
+                Element {
+                    id: 2,
+                    key: "k2".into(),
+                    role: "custom".into(),
+                    name: "   ".into(),
+                    value: Some(String::new()),
+                    enabled: true,
+                    is_password: false,
+                    rect: Rect::default(),
+                },
+                Element {
+                    id: 3,
+                    key: "k3".into(),
+                    role: "image".into(),
+                    name: String::new(),
+                    value: None,
+                    enabled: true,
+                    is_password: false,
+                    rect: Rect::default(),
+                },
+                Element {
+                    id: 4,
+                    key: "k4".into(),
+                    role: "text".into(),
+                    name: "Ready".into(),
+                    value: None,
+                    enabled: true,
+                    is_password: false,
+                    rect: Rect::default(),
+                },
+                Element {
+                    id: 5,
+                    key: "k5".into(),
+                    role: "text".into(),
+                    name: "Ready".into(),
+                    value: None,
+                    enabled: true,
+                    is_password: false,
+                    rect: Rect::default(),
+                },
+                Element {
+                    id: 6,
+                    key: "k6".into(),
+                    role: "menuitem".into(),
+                    name: "File".into(),
+                    value: None,
+                    enabled: true,
+                    is_password: false,
+                    rect: Rect::default(),
+                },
+                mk_el(7, "", Some("secret"), true), // password field kept and redacted
+            ],
+        });
+
+        let roles: Vec<(&str, &str)> = snap
+            .elements
+            .iter()
+            .map(|e| (e.role.as_str(), e.name.as_str()))
+            .collect();
+        assert_eq!(
+            roles,
+            vec![("text", "Ready"), ("menuitem", "File"), ("edit", "")]
+        );
+        assert_eq!(snap.elements[0].id, 1);
+        assert_eq!(snap.elements[1].id, 2);
+        assert_eq!(snap.elements[2].id, 3);
+        assert!(snap.elements[2].is_password);
+        assert_eq!(snap.elements[2].value, None);
     }
 }

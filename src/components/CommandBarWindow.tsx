@@ -117,6 +117,7 @@ export function CommandBarWindow() {
         previous_step: null,
         active_step: "Reading active window...",
         summary: `Starting ${activeMode} task...`,
+        metrics: null,
       },
     });
 
@@ -273,10 +274,10 @@ export function CommandBarWindow() {
               )}
             </div>
 
-            {/* Line 3: status / final summary */}
+            {/* Line 3: status / final summary + latency pill */}
             <div className="flex h-5 items-center justify-between gap-2 text-[11px]">
               <span
-                className="truncate"
+                className="min-w-0 truncate"
                 style={{
                   color:
                     drawer.update.status === "failed"
@@ -286,9 +287,19 @@ export function CommandBarWindow() {
               >
                 {drawer.update.summary || `Running in ${drawer.update.mode} mode`}
               </span>
-              <span className="font-mono-code shrink-0 text-[var(--text-muted)]">
-                {drawer.update.mode}
-              </span>
+              <div className="flex shrink-0 items-center gap-2">
+                {drawer.update.metrics && (
+                  <span
+                    title={`Step ${drawer.update.metrics.step} total ${drawer.update.metrics.total_ms}ms`}
+                    className="font-mono-code rounded border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-1.5 py-0 text-[10px] text-[var(--text-muted)]"
+                  >
+                    {`observe ${drawer.update.metrics.observe_ms}ms · llm ${drawer.update.metrics.llm_ms}ms`}
+                  </span>
+                )}
+                <span className="font-mono-code text-[var(--text-muted)]">
+                  {drawer.update.mode}
+                </span>
+              </div>
             </div>
           </div>
         )}

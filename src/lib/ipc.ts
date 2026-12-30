@@ -25,6 +25,14 @@ export interface AppConfigSnapshot {
   secret_backend: string;
 }
 
+/** Per-step latency telemetry emitted after planning each turn. */
+export interface StepMetrics {
+  step: number;
+  observe_ms: number;
+  llm_ms: number;
+  total_ms: number;
+}
+
 /** Live status event emitted during `DryRun` and `Guide` tasks. */
 export interface TaskUpdate {
   status: "running" | "done" | "stopped" | "failed";
@@ -32,6 +40,7 @@ export interface TaskUpdate {
   previous_step: string | null;
   active_step: string;
   summary: string;
+  metrics: StepMetrics | null;
 }
 
 export const MODE_OPTIONS: ReadonlyArray<{

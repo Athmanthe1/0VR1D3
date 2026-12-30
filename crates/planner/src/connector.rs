@@ -26,6 +26,8 @@ fn ensure_rustls_provider() {
 }
 
 /// HTTP model connector using `reqwest` + `rustls` (ring) with zero hard-coded model IDs.
+/// Cheaply `Clone`-able: shares the underlying `reqwest::Client` connection pool.
+#[derive(Clone)]
 pub struct Connector {
     client: Client,
     gemini: GeminiBackend,

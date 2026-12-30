@@ -54,9 +54,21 @@ export function VoiceOrb({ state = "idle", mode = "DryRun" }: VoiceOrbProps) {
     }
   }
 
+  function openCommandBarSafe() {
+    void ipc.toggleCommandBar().catch((err) => {
+      console.error("[0VR1D3] open/toggle command bar failed:", err);
+    });
+  }
+
+  function openSettingsSafe() {
+    void ipc.openSettings().catch((err) => {
+      console.error("[0VR1D3] open settings failed:", err);
+    });
+  }
+
   function handlePointerUp() {
     if (!dragging.current && dragOrigin.current) {
-      void ipc.toggleCommandBar();
+      openCommandBarSafe();
     }
     dragOrigin.current = null;
     dragging.current = false;
@@ -76,7 +88,7 @@ export function VoiceOrb({ state = "idle", mode = "DryRun" }: VoiceOrbProps) {
       {/* Subtle hover-only settings trigger */}
       <button
         type="button"
-        onClick={() => void ipc.openSettings()}
+        onClick={openSettingsSafe}
         title="Open Settings"
         aria-label="Open Settings"
         className="absolute top-2.5 right-6 flex h-6 w-6 items-center justify-center rounded-full border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] opacity-0 transition-opacity duration-150 group-hover:opacity-100 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] focus-visible:opacity-100 focus-visible:outline-2 focus-visible:outline-[var(--accent-primary)]"
@@ -97,7 +109,7 @@ export function VoiceOrb({ state = "idle", mode = "DryRun" }: VoiceOrbProps) {
         onKeyDown={(e) => {
           if (e.key === "Enter" || e.key === " ") {
             e.preventDefault();
-            void ipc.toggleCommandBar();
+            openCommandBarSafe();
           }
         }}
         animate={{ rotateX: tilt.x, rotateY: tilt.y }}

@@ -169,7 +169,11 @@ export function SettingsWindow() {
         </div>
         <button
           type="button"
-          onClick={() => void ipc.openCommandBar()}
+          onClick={() => {
+            void ipc.openCommandBar().catch((err) => {
+              setFeedback({ tone: "error", message: formatError(err) });
+            });
+          }}
           className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 py-1.5 text-[12px] text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
         >
           Open Command Bar

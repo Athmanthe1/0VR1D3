@@ -1,8 +1,10 @@
 use crate::policy::{self, Verdict};
 use crate::types::{Action, Mode, Outcome, Snapshot};
+use serde::{Deserialize, Serialize};
 use std::collections::{hash_map::DefaultHasher, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
 pub const MAX_STEPS: usize = 25;
 pub const MAX_FAILURES: u8 = 3;
@@ -32,6 +34,15 @@ pub trait Planner {
     fn next_action(&mut self, turn: &Turn) -> Result<Action, String>;
 }
 
+/// Per-step latency telemetry emitted to the UI without affecting safety checks.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StepMetrics {
+    pub step: usize,
+    pub observe_ms: u64,
+    pub llm_ms: u64,
+    pub total_ms: u64,
+}
+
 /// User side. Approval must come from a physical mouse click on Approve.
 pub trait Human {
     fn approve(&mut self, what: &str, why: &str) -> bool;
@@ -39,6 +50,8 @@ pub trait Human {
     fn notify(&mut self, line: &str);
     /// Blocks while the user has taken over the mouse or keyboard.
     fn wait_while_paused(&mut self) {}
+    /// Optional latency telemetry callback invoked after planning each step.
+    fn on_step_metrics(&mut self, _metrics: StepMetrics) {}
 }
 
 #[derive(Debug, PartialEq)]
@@ -148,15 +161,9 @@ pub fn run(
     let stopped = || cancel.load(Ordering::SeqCst);
     let by_user = || TaskResult::Stopped("stopped by user".into());
 
-    let outline = match backend.observe() {
-        Ok(s) => planner.outline(goal, &redact(&s, cfg)),
-        Err(e) => return TaskResult::Failed(format!("cannot read the screen: {e}")),
-    };
-    for line in &outline {
-        human.notify(line);
-    }
+    let outline: Vec<String> = Vec::new();
 
-    for _ in 0..MAX_STEPS {
+    for step_idx in 0..MAX_STEPS {
         human.wait_while_paused();
         if stopped() {
             return by_user();
@@ -165,10 +172,13 @@ pub fn run(
             return TaskResult::Failed("three failures in a row".into());
         }
 
+        let step_start = Instant::now();
+        let observe_start = Instant::now();
         let screen = match backend.observe() {
             Ok(s) => s,
             Err(e) => return TaskResult::Failed(format!("cannot read the screen: {e}")),
         };
+        let observe_ms = observe_start.elapsed().as_millis() as u64;
         let visible = redact(&screen, cfg);
         let shot = image.take();
         let turn = Turn {
@@ -179,10 +189,18 @@ pub fn run(
             screen: &visible,
             image: shot.as_deref(),
         };
+        let llm_start = Instant::now();
         let action = match planner.next_action(&turn) {
             Ok(a) => a,
             Err(e) => return TaskResult::Failed(format!("model: {e}")),
         };
+        let llm_ms = llm_start.elapsed().as_millis() as u64;
+        human.on_step_metrics(StepMetrics {
+            step: step_idx + 1,
+            observe_ms,
+            llm_ms,
+            total_ms: step_start.elapsed().as_millis() as u64,
+        });
         if stopped() {
             return by_user();
         }

@@ -1009,10 +1009,217 @@ fn gemini_4_payload_sets_low_thinking_omits_temperature_and_sets_output_cap() {
     for req in reqs {
         let body: Value = serde_json::from_str(&req.body).unwrap();
         let cfg = &body["generationConfig"];
-        assert_eq!(cfg["thinkingConfig"]["thinkingLevel"], "low");
+        assert_eq!(cfg["thinkingConfig"]["thinkingLevel"], "minimal");
         assert!(cfg.get("temperature").is_none());
         assert!(cfg["maxOutputTokens"].as_u64().unwrap() >= 2048);
     }
+}
+
+#[test]
+fn gemini_low_latency_thinking_configs_and_400_fallback() {
+    let srv = MockServer::start(vec![
+        // 1) gemini-2.5-flash rejects thinkingBudget: 0 with HTTP 400 -> fallback retries once without thinkingConfig
+        MockResponse::json(
+            400,
+            "Bad Request",
+            json!({ "error": { "message": "thinkingConfig.thinkingBudget is not supported" } }),
+        ),
+        MockResponse::json(
+            200,
+            "OK",
+            json!({ "candidates": [{ "content": { "parts": [{ "text": "ok-fallback" }] } }] }),
+        ),
+        // 2) gemini-4-hydrogen uses low
+        MockResponse::json(
+            200,
+            "OK",
+            json!({ "candidates": [{ "content": { "parts": [{ "text": "ok-h" }] } }] }),
+        ),
+        // 3) gemini-3.8-flash uses low
+        MockResponse::json(
+            200,
+            "OK",
+            json!({ "candidates": [{ "content": { "parts": [{ "text": "ok-38" }] } }] }),
+        ),
+        // 4) gemini-3.5-flash uses minimal
+        MockResponse::json(
+            200,
+            "OK",
+            json!({ "candidates": [{ "content": { "parts": [{ "text": "ok-35" }] } }] }),
+        ),
+    ]);
+    let conn = connector_for(&[(Provider::Gemini, srv.base_url.clone())]);
+    // Clone reuses the underlying reqwest::Client connection pool.
+    let reused = conn.clone();
+    let key = ApiKey::new("test-key");
+
+    let r1 = rt()
+        .block_on(conn.chat_once(Provider::Gemini, "gemini-2.5-flash", &key, "hi"))
+        .expect("2.5 fallback succeeds");
+    assert_eq!(r1, "ok-fallback");
+
+    assert_eq!(
+        rt().block_on(reused.chat_once(Provider::Gemini, "gemini-4-hydrogen", &key, "hi"))
+            .unwrap(),
+        "ok-h"
+    );
+    assert_eq!(
+        rt().block_on(reused.chat_once(Provider::Gemini, "gemini-3.8-flash", &key, "hi"))
+            .unwrap(),
+        "ok-38"
+    );
+    assert_eq!(
+        rt().block_on(reused.chat_once(Provider::Gemini, "gemini-3.5-flash", &key, "hi"))
+            .unwrap(),
+        "ok-35"
+    );
+
+    let reqs = srv.take_requests();
+    assert_eq!(reqs.len(), 5);
+    let b0: Value = serde_json::from_str(&reqs[0].body).unwrap();
+    let b1: Value = serde_json::from_str(&reqs[1].body).unwrap();
+    let b2: Value = serde_json::from_str(&reqs[2].body).unwrap();
+    let b3: Value = serde_json::from_str(&reqs[3].body).unwrap();
+    let b4: Value = serde_json::from_str(&reqs[4].body).unwrap();
+    assert_eq!(
+        b0["generationConfig"]["thinkingConfig"]["thinkingBudget"],
+        0
+    );
+    assert!(b1["generationConfig"].get("thinkingConfig").is_none());
+    assert_eq!(
+        b2["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+        "low"
+    );
+    assert_eq!(
+        b3["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+        "low"
+    );
+    assert_eq!(
+        b4["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+        "minimal"
+    );
+}
+
+#[test]
+fn a11y_compressor_prunes_wrappers_dedups_text_and_prioritizes_dialogs() {
+    let screen = Snapshot {
+        app: "notepad.exe".into(),
+        title: "Untitled - Notepad".into(),
+        elements: vec![
+            Element {
+                id: 1,
+                key: "k1".into(),
+                role: "pane".into(),
+                name: String::new(),
+                value: None,
+                enabled: true,
+                is_password: false,
+                ..Default::default()
+            },
+            Element {
+                id: 2,
+                key: "k2".into(),
+                role: "custom".into(),
+                name: "  ".into(),
+                value: Some(String::new()),
+                enabled: true,
+                is_password: false,
+                ..Default::default()
+            },
+            Element {
+                id: 3,
+                key: "k3".into(),
+                role: "image".into(),
+                name: String::new(),
+                value: None,
+                enabled: true,
+                is_password: false,
+                ..Default::default()
+            },
+            Element {
+                id: 4,
+                key: "k4".into(),
+                role: "edit".into(),
+                name: "Text editor".into(),
+                value: Some(String::new()),
+                enabled: true,
+                is_password: false,
+                ..Default::default()
+            },
+            Element {
+                id: 5,
+                key: "k5".into(),
+                role: "text".into(),
+                name: "Ln 1, Col 1".into(),
+                value: None,
+                enabled: true,
+                is_password: false,
+                ..Default::default()
+            },
+            Element {
+                id: 6,
+                key: "k6".into(),
+                role: "text".into(),
+                name: "Ln 1, Col 1".into(),
+                value: None,
+                enabled: true,
+                is_password: false,
+                ..Default::default()
+            },
+            Element {
+                id: 7,
+                key: "k7".into(),
+                role: "edit".into(),
+                name: "Password".into(),
+                value: Some("should-stay-redacted".into()),
+                enabled: true,
+                is_password: true,
+                ..Default::default()
+            },
+            Element {
+                id: 8,
+                key: "k8".into(),
+                role: "menuitem".into(),
+                name: "File".into(),
+                value: None,
+                enabled: true,
+                is_password: false,
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let turn = Turn {
+        goal: "open File menu",
+        mode: Mode::DryRun,
+        outline: &[],
+        log: &[],
+        screen: &screen,
+        image: None,
+    };
+
+    let msg = format_user_message(&turn, 4000);
+    // Boilerplate omitted when outline/log are empty and value is empty.
+    assert!(!msg.contains("PLAN:"));
+    assert!(!msg.contains("LOG:"));
+    assert!(!msg.contains("= \"\""));
+    assert!(!msg.contains("=\"\""));
+    // Unnamed wrappers dropped.
+    assert!(!msg.contains("[1] pane"));
+    assert!(!msg.contains("[2] custom"));
+    assert!(!msg.contains("[3] image"));
+    // Consecutive static text deduplicated.
+    assert!(msg.contains("[5] text \"Ln 1, Col 1\""));
+    assert!(!msg.contains("[6] text \"Ln 1, Col 1\""));
+    // Password field preserved without leaking value.
+    assert!(msg.contains("[7] edit \"Password\""));
+    assert!(!msg.contains("should-stay-redacted"));
+    // Menuitem prioritized ahead of regular editor controls.
+    let menu_pos = msg.find("[8] menuitem \"File\"").expect("menuitem present");
+    let edit_pos = msg
+        .find("[4] edit \"Text editor\"")
+        .expect("editor present");
+    assert!(menu_pos < edit_pos);
 }
 
 #[test]

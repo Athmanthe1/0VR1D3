@@ -2,7 +2,7 @@
 
 use crate::types::ConnectorError;
 use exec_core::engine::Turn;
-use exec_core::types::{Action, Snapshot};
+use exec_core::types::{Action, Element, Snapshot};
 use serde_json::{json, Map, Value};
 
 /// Conservative target token cap so requests fit Groq's free 8,000 TPM limit.
@@ -349,6 +349,81 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     out
 }
 
+fn is_prunable_container(role: &str) -> bool {
+    matches!(
+        role,
+        "window"
+            | "pane"
+            | "group"
+            | "custom"
+            | "image"
+            | "toolbar"
+            | "menubar"
+            | "menu"
+            | "list"
+            | "tree"
+            | "tab"
+            | "datagrid"
+            | "table"
+            | "header"
+            | "statusbar"
+            | "titlebar"
+            | "scrollbar"
+            | "separator"
+            | "tooltip"
+    )
+}
+
+fn is_dialog_or_menu_element(el: &Element) -> bool {
+    let role = el.role.as_str();
+    let lower_name = el.name.to_lowercase();
+    matches!(role, "menuitem" | "menu")
+        || lower_name.contains("dialog")
+        || lower_name.contains("confirm")
+        || lower_name.contains("modal")
+        || lower_name.contains("popup")
+}
+
+/// Apply A11y-Compressor pruning before sending a `Snapshot` to the LLM:
+/// 1. Drop unnamed/valueless non-interactive container wrappers (`pane`, `group`, `custom`, `image`, ...).
+/// 2. Always preserve interactive controls and `is_password` elements.
+/// 3. Deduplicate identical consecutive static `text` elements.
+/// 4. Prioritize dialog/menu/popup controls first when present so they survive truncation.
+pub fn compress_snapshot_elements(screen: &Snapshot) -> Vec<&Element> {
+    let mut kept: Vec<&Element> = Vec::with_capacity(screen.elements.len());
+    let mut prev_text: Option<(&str, Option<&str>)> = None;
+
+    for el in &screen.elements {
+        let name = el.name.trim();
+        let val = el.value.as_deref().map(str::trim).filter(|v| !v.is_empty());
+
+        if !el.is_password && is_prunable_container(&el.role) && name.is_empty() && val.is_none() {
+            continue;
+        }
+        if el.role == "text" && !el.is_password {
+            if name.is_empty() && val.is_none() {
+                continue;
+            }
+            if prev_text == Some((name, val)) {
+                continue;
+            }
+            prev_text = Some((name, val));
+        } else {
+            prev_text = None;
+        }
+        kept.push(el);
+    }
+
+    if kept.iter().any(|e| is_dialog_or_menu_element(e)) {
+        let (mut priority, rest): (Vec<&Element>, Vec<&Element>) =
+            kept.into_iter().partition(|e| is_dialog_or_menu_element(e));
+        priority.extend(rest);
+        priority
+    } else {
+        kept
+    }
+}
+
 fn format_element_line(
     id: u32,
     role: &str,
@@ -361,9 +436,9 @@ fn format_element_line(
     let safe_name = truncate_chars(name, max_name);
     if is_password {
         format!("[{id}] {role} {safe_name:?}")
-    } else if let Some(v) = value {
+    } else if let Some(v) = value.map(str::trim).filter(|v| !v.is_empty()) {
         let safe_val = truncate_chars(v, max_val);
-        format!("[{id}] {role} {safe_name:?} = {safe_val:?}")
+        format!("[{id}] {role} {safe_name:?}={safe_val:?}")
     } else {
         format!("[{id}] {role} {safe_name:?}")
     }
@@ -385,20 +460,16 @@ fn assemble_turn_message(
     out.push_str("MODE: ");
     out.push_str(mode);
     out.push('\n');
-    out.push_str("PLAN:\n");
-    if plan_lines.is_empty() {
-        out.push_str("(none)\n");
-    } else {
+    if !plan_lines.is_empty() {
+        out.push_str("PLAN:\n");
         for line in plan_lines {
             out.push_str("- ");
             out.push_str(line);
             out.push('\n');
         }
     }
-    out.push_str("LOG:\n");
-    if log_lines.is_empty() {
-        out.push_str("(nothing yet)\n");
-    } else {
+    if !log_lines.is_empty() {
+        out.push_str("LOG:\n");
         for line in log_lines {
             out.push_str(line);
             out.push('\n');
@@ -410,9 +481,7 @@ fn assemble_turn_message(
         out.push_str(line);
     }
     if truncated_elements > 0 {
-        out.push_str(&format!(
-            "\n... ({truncated_elements} more elements omitted)"
-        ));
+        out.push_str(&format!("\n... ({truncated_elements} more)"));
     }
     out
 }
@@ -423,7 +492,7 @@ fn assemble_turn_message(
 pub fn format_user_message(turn: &Turn<'_>, max_chars: usize) -> String {
     let mode_str = format!("{:?}", turn.mode);
     let safe_title = truncate_chars(&turn.screen.title, 120);
-    let screen_header = format!("SCREEN app={} title={safe_title:?}", turn.screen.app);
+    let screen_header = format!("SCREEN {} {safe_title:?}", turn.screen.app);
 
     let mut plan_lines: Vec<String> = turn
         .outline
@@ -438,12 +507,11 @@ pub fn format_user_message(turn: &Turn<'_>, max_chars: usize) -> String {
         .map(|l| truncate_chars(l, MAX_LOG_LINE_CHARS))
         .collect();
 
+    let compressed = compress_snapshot_elements(turn.screen);
     let mut max_name = 80usize;
     let mut max_val = 200usize;
-    let build_elements = |screen: &Snapshot, name_cap: usize, val_cap: usize| -> Vec<String> {
-        screen
-            .elements
-            .iter()
+    let build_elements = |els: &[&Element], name_cap: usize, val_cap: usize| -> Vec<String> {
+        els.iter()
             .map(|e| {
                 format_element_line(
                     e.id,
@@ -458,7 +526,7 @@ pub fn format_user_message(turn: &Turn<'_>, max_chars: usize) -> String {
             .collect()
     };
 
-    let mut element_lines = build_elements(turn.screen, max_name, max_val);
+    let mut element_lines = build_elements(&compressed, max_name, max_val);
     let mut msg = assemble_turn_message(
         turn.goal,
         &mode_str,
@@ -493,7 +561,7 @@ pub fn format_user_message(turn: &Turn<'_>, max_chars: usize) -> String {
     for (name_cap, val_cap) in [(60, 80), (40, 40)] {
         max_name = name_cap;
         max_val = val_cap;
-        element_lines = build_elements(turn.screen, max_name, max_val);
+        element_lines = build_elements(&compressed, max_name, max_val);
         msg = assemble_turn_message(
             turn.goal,
             &mode_str,
@@ -558,7 +626,7 @@ pub fn format_outline_message(goal: &str, screen: &Snapshot, max_chars: usize) -
         truncate_chars(&screen.title, 120)
     );
     let mut omitted = 0usize;
-    for el in &screen.elements {
+    for el in compress_snapshot_elements(screen) {
         let line = format_element_line(
             el.id,
             &el.role,

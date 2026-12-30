@@ -230,12 +230,35 @@ fn is_gemini_4_model(model_id: &str) -> bool {
 }
 
 fn apply_gemini_generation_config(payload: &mut Value, model_id: &str) {
-    if is_gemini_4_model(model_id) {
-        // Omit temperature (let Gemini 4 use native default) and keep thinking low
-        // with enough output tokens so thought tokens never starve the reply/tool call.
+    let lower = model_id.to_lowercase();
+    if is_gemini_4_model(&lower) {
+        // Gemini Helium supports `minimal`; other Gemini 4 variants require at least `low`.
+        // Omit temperature (let Gemini 4 use native default) and keep output headroom.
+        let level = if lower == "gemini-4-helium" || lower == "gemini-helium" {
+            "minimal"
+        } else {
+            "low"
+        };
         payload["generationConfig"] = json!({
-            "thinkingConfig": { "thinkingLevel": "low" },
+            "thinkingConfig": { "thinkingLevel": level },
             "maxOutputTokens": 2048
+        });
+    } else if lower.starts_with("gemini-2.5-flash") {
+        // Gemini 2.5 Flash / Flash-Lite support disabling thinking with budget 0 for lowest latency.
+        payload["generationConfig"] = json!({
+            "thinkingConfig": { "thinkingBudget": 0 },
+            "maxOutputTokens": 1024
+        });
+    } else if lower.starts_with("gemini-3.") && lower.contains("flash") {
+        // 3.7/3.8 Flash reject `minimal`; earlier 3.x Flash models accept it (400 retries without thinkingConfig).
+        let level = if lower.starts_with("gemini-3.7-") || lower.starts_with("gemini-3.8-") {
+            "low"
+        } else {
+            "minimal"
+        };
+        payload["generationConfig"] = json!({
+            "thinkingConfig": { "thinkingLevel": level },
+            "maxOutputTokens": 1024
         });
     }
 }
@@ -245,7 +268,12 @@ fn is_thinking_config_400(err: &ConnectorError) -> bool {
         ConnectorError::BadResponse(msg) => {
             let lower = msg.to_lowercase();
             lower.contains("http 400")
-                && (lower.contains("thinkingconfig") || lower.contains("thinkinglevel"))
+                && (lower.contains("thinkingconfig")
+                    || lower.contains("thinkinglevel")
+                    || lower.contains("thinkingbudget")
+                    || lower.contains("thinking_level")
+                    || lower.contains("thinking_budget")
+                    || lower.contains("thinking level"))
         }
         _ => false,
     }
@@ -398,6 +426,7 @@ fn openai_supports_vision(id: &str) -> bool {
 }
 
 /// Gemini REST v1beta backend (`generativelanguage.googleapis.com/v1beta`).
+#[derive(Clone)]
 pub(crate) struct GeminiBackend {
     base_url: String,
 }
@@ -653,6 +682,7 @@ fn extract_gemini_text(val: &Value) -> Option<String> {
 }
 
 /// OpenAI-compatible backend used by Groq (and reusable for NVIDIA NIM & OpenRouter in Step 10).
+#[derive(Clone)]
 pub(crate) struct OpenAiCompatBackend {
     provider: Provider,
     base_url: String,

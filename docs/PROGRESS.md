@@ -214,3 +214,34 @@
 
 ### Next Milestone
 - After pushing and confirming Windows CI + M1 (`dump.exe`) & M2 (`guide_test.exe`) runtime checks on Windows: **Step 5** — Hooks, Stop (`Esc ×2`), Pause, and Physical Approval Card (Spec M3).
+
+### Step 4 Follow-Up — Windows WebView2 Window Crashes & DryRun/Guide Latency (Phase A)
+**Status:** PASS on Linux host (`45/45` workspace tests, clippy/fmt/tsc/build green). Windows re-test pending push and CI artifact run.
+
+#### Completed
+- **Bug Fix 1 — Eliminated WebView2 window-open crashes (`src-tauri/src/lib.rs`, `src/components/VoiceOrb.tsx`, `src/components/SettingsWindow.tsx`):**
+  - Converted `open_command_bar`, `toggle_command_bar`, `close_command_bar`, `resize_command_bar`, `open_settings`, and `close_settings` to `async fn` commands so `WebviewWindowBuilder::build()` runs off Windows WebView2's synchronous IPC callback thread (per Tauri v2 docs).
+  - Dispatched tray menu actions (`toggle_bar`, `open_settings`) via `tauri::async_runtime::spawn`.
+  - Added `focus_existing_window` (`unminimize()`, `show()`, `set_focus()`) when target windows already exist instead of recreating them.
+  - Removed panicking `.expect()` calls on `AppState::new()` / `run()` and logged errors cleanly on `build()`, `hwnd()`, `WDA_EXCLUDEFROMCAPTURE`, `unminimize()`, `show()`, `set_focus()`, and frontend IPC rejections.
+- **Performance Fix 2 — Cut DryRun & Guide latency (`crates/exec-core`, `crates/planner`, `crates/windows-backend`, `src-tauri`, `src/`):**
+  - Removed the separate blocking pre-loop `observe()` + `planner.outline()` round-trip in `exec_core::engine::run` (keeping `Planner::outline` trait method with default empty `Vec::new()`). Turn 1 now does **1 `observe()` + 1 LLM call**; `DryRun` never re-reads the screen after `next_action()`. All existing safety checks (`redact`, `mode_allows`, `policy::check`, `retarget`, `check_after_reread`) remain intact.
+  - Applied A11y-Compressor UIA pruning: `model.rs` drops unnamed/valueless `custom`/`image` wrappers and deduplicates consecutive static `text` elements; `uia_worker.rs` prioritizes open modal/menu subtrees (`50009`/`50032`) using a priority queue (zero new Win32 APIs); `prompt.rs` drops unnamed/valueless container wrappers, deduplicates consecutive static `text`, prioritizes dialog/menu/popup elements, omits `= ""`, and omits empty `PLAN:`/`LOG:` boilerplate.
+  - Tuned Gemini low-latency thinking configs in `providers.rs`: `thinkingBudget: 0` on `gemini-2.5-flash*`, `thinkingLevel: "minimal"` on `gemini-4-helium` / `gemini-helium` / earlier `gemini-3.*` Flash, and `thinkingLevel: "low"` on other Gemini 4 variants and `gemini-3.7`/`3.8` Flash, with automatic 1-time fallback without `thinkingConfig` on HTTP 400 (widened matcher for `thinkingBudget`/`thinkingLevel`).
+  - Made `Connector`, `GeminiBackend`, and `OpenAiCompatBackend` `Clone` and reused `state.connector.clone()` in `start_task` so the shared `reqwest::Client` / TLS pool persists across commands.
+  - Added `StepMetrics` (`step`, `observe_ms`, `llm_ms`, `total_ms`) and `Human::on_step_metrics` in `exec-core`, forwarded in `TaskUpdate` from `src-tauri`, and displayed as a subtle JetBrains Mono pill (`observe Xms · llm Yms`) in `CommandBarWindow`.
+- **Documentation:** Created [docs/REFERENCES.md](docs/REFERENCES.md) documenting UFO², A11y-Compressor, EchoPath, DeltaReplay, Speculative Actions, AQuaUI, GUIPruner, VPI-Bench, CaMeL, Freefall (MIT), and Tauri v2 `WebviewWindowBuilder`.
+- **Tests:**
+  - Updated `nothing_runs_if_the_button_changed_during_approval` and `retarget_rejects_element_that_became_password` fixture screen sequences (no assertions weakened) to match single-read turn-1 flow.
+  - Added `turn_one_skips_outline_and_emits_step_metrics` (`exec-core`), `finalize_snapshot_prunes_unnamed_wrappers_and_dedups_static_text` (`windows-backend`), `gemini_low_latency_thinking_configs_and_400_fallback` and `a11y_compressor_prunes_wrappers_dedups_text_and_prioritizes_dialogs` (`planner`), and updated `gemini_4_payload_sets_low_thinking_omits_temperature_and_sets_output_cap` for `gemini-4-helium` `"minimal"`.
+
+#### Verification Summary (Linux Host — Fedora 45)
+- `cargo fmt --all -- --check`: **PASS** (exit 0)
+- `cargo clippy --workspace --all-targets -- -D warnings`: **PASS** (0 warnings)
+- `cargo test --workspace`: **PASS** (`45 passed; 0 failed`)
+  - `exec-core`: `14 passed; 0 failed; 0 ignored`
+  - `planner`: `19 passed; 0 failed; 0 ignored`
+  - `windows-backend`: `12 passed; 0 failed; 0 ignored`
+  - `ovr1d3` / `ovr1d3_lib` / doc-tests: `0 passed; 0 failed`
+- `npx tsc --noEmit`: **PASS** (0 errors)
+- `npm run build`: **PASS** (`vite build` succeeded in 246ms; `dist/assets/index-BtTT1oPW.js 355.91 kB`)
