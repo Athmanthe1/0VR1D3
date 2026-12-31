@@ -674,8 +674,8 @@ impl Backend for TrackingBackend {
 
 fn restore_target_focus_after_ui(target_hwnd: isize) {
     if target_hwnd != 0 {
-        if let Err(err) = windows_backend::focus_window_hwnd(target_hwnd) {
-            eprintln!("[0VR1D3] handoff focus restore warning: {err}");
+        if let Err(err) = windows_backend::force_foreground(target_hwnd) {
+            eprintln!("[0VR1D3] handoff force_foreground warning: {err}");
         }
         thread::sleep(Duration::from_millis(40));
     }

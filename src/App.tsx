@@ -14,10 +14,27 @@ function getWindowLabel(): string {
   }
 }
 
+function windowKindFromLabel(label: string): string {
+  if (label === "SettingsWindow") return "settings";
+  if (label === "CommandBarWindow") return "command-bar";
+  if (label === "ApprovalCardWindow") return "approval";
+  return "orb";
+}
+
 export function App() {
   const [label] = useState<string>(() => getWindowLabel());
   const [mode, setMode] = useState<Mode>("DryRun");
   const [taskUpdate, setTaskUpdate] = useState<TaskUpdate | null>(null);
+
+  useEffect(() => {
+    const kind = windowKindFromLabel(label);
+    document.documentElement.dataset.window = kind;
+    document.body.dataset.window = kind;
+    return () => {
+      delete document.documentElement.dataset.window;
+      delete document.body.dataset.window;
+    };
+  }, [label]);
 
   useEffect(() => {
     if (label !== "OrbWindow") return;

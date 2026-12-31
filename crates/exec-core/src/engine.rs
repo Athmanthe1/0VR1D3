@@ -162,6 +162,7 @@ pub fn run(
     let mut log: Vec<String> = Vec::new();
     let mut image: Option<Vec<u8>> = None;
     let mut failures = 0u8;
+    let mut last_failure_reason: Option<String> = None;
     let mut seen: HashMap<(String, u64), u8> = HashMap::new();
     let mut unknown: HashSet<String> = HashSet::new();
     let stopped = || cancel.load(Ordering::SeqCst);
@@ -175,7 +176,10 @@ pub fn run(
             return by_user();
         }
         if failures >= MAX_FAILURES {
-            return TaskResult::Failed("three failures in a row".into());
+            return TaskResult::Failed(match last_failure_reason {
+                Some(ref reason) => format!("three failures in a row: {reason}"),
+                None => "three failures in a row".into(),
+            });
         }
 
         let step_start = Instant::now();
@@ -231,7 +235,10 @@ pub fn run(
 
         let what = describe(&action, &screen);
         if !policy::mode_allows(mode, &action) {
-            log.push(format!("REFUSED in {mode:?} mode: {what}"));
+            let msg = format!("REFUSED in {mode:?} mode: {what}");
+            human.notify(&msg);
+            log.push(msg.clone());
+            last_failure_reason = Some(msg);
             failures += 1;
             continue;
         }
@@ -245,7 +252,10 @@ pub fn run(
 
         let mut why = match policy::check(&action, &screen, cfg) {
             Verdict::Block(reason) => {
-                log.push(format!("BLOCKED ({reason}): {what}"));
+                let msg = format!("BLOCKED ({reason}): {what}");
+                human.notify(&msg);
+                log.push(msg.clone());
+                last_failure_reason = Some(msg);
                 failures += 1;
                 continue;
             }
@@ -270,14 +280,19 @@ pub fn run(
             Err(e) => return TaskResult::Failed(format!("cannot read the screen: {e}")),
         };
         let Some(action) = retarget(&action, &screen, &fresh) else {
-            log.push(format!("SKIPPED, screen changed: {what}"));
+            let msg = format!("SKIPPED, screen changed: {what}");
+            human.notify(&msg);
+            log.push(msg.clone());
+            last_failure_reason = Some(msg);
             failures += 1;
             continue;
         };
         if let Some(msg) =
             check_after_reread(policy::check(&action, &fresh, cfg), why.is_some(), &what)
         {
-            log.push(msg);
+            human.notify(&msg);
+            log.push(msg.clone());
+            last_failure_reason = Some(msg);
             failures += 1;
             continue;
         }
@@ -289,25 +304,36 @@ pub fn run(
         match backend.perform(&action, &fresh, mode, cancel) {
             Outcome::Done(note) => {
                 failures = 0;
+                last_failure_reason = None;
                 log.push(format!("OK: {what}. {note}"));
             }
             Outcome::Image(png) => {
                 failures = 0;
+                last_failure_reason = None;
                 image = Some(png);
                 log.push("OK: screenshot attached".into());
             }
             Outcome::NoChange => {
+                let msg = format!("NO CHANGE: {what}");
+                human.notify(&msg);
+                log.push(msg.clone());
+                last_failure_reason = Some(msg);
                 failures += 1;
-                log.push(format!("NO CHANGE: {what}"));
             }
             Outcome::Failed(e) => {
+                let msg = format!("FAILED: {what}. {e}");
+                human.notify(&msg);
+                log.push(msg.clone());
+                last_failure_reason = Some(msg);
                 failures += 1;
-                log.push(format!("FAILED: {what}. {e}"));
             }
             Outcome::Unknown(e) => {
+                let msg = format!("UNKNOWN, check the screen first: {what}. {e}");
+                human.notify(&msg);
+                log.push(msg.clone());
+                last_failure_reason = Some(msg);
                 failures += 1;
                 unknown.insert(what.clone());
-                log.push(format!("UNKNOWN, check the screen first: {what}. {e}"));
             }
         }
     }

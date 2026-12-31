@@ -131,17 +131,23 @@ pub fn capture_foreground_external_hwnd() -> Option<isize> {
     }
 }
 
-/// Bring a target HWND to the foreground (no-op error on non-Windows hosts).
-pub fn focus_window_hwnd(hwnd: isize) -> Result<(), String> {
+/// Bring a target HWND to the foreground with hung-window-safe `AttachThreadInput`
+/// and 400 ms verification polling (error on non-Windows hosts).
+pub fn force_foreground(hwnd: isize) -> Result<(), String> {
     #[cfg(windows)]
     {
-        crate::uia_worker::focus_hwnd(hwnd)
+        crate::uia_worker::force_foreground(hwnd)
     }
     #[cfg(not(windows))]
     {
         let _ = hwnd;
-        Err("focus_window_hwnd is only supported on Windows".into())
+        Err("force_foreground is only supported on Windows".into())
     }
+}
+
+/// Bring a target HWND to the foreground (no-op error on non-Windows hosts).
+pub fn focus_window_hwnd(hwnd: isize) -> Result<(), String> {
+    force_foreground(hwnd)
 }
 
 /// Format HWND, PID, Win32 class name, and title for diagnostics (e.g. M4 focus-theft reports).
@@ -619,6 +625,60 @@ impl WindowsBackend {
     }
 
     #[cfg(windows)]
+    fn type_into_element_via_drive(
+        &mut self,
+        hwnd: isize,
+        el: &exec_core::types::Element,
+        text: &str,
+        is_browser: bool,
+        cancel: &AtomicBool,
+    ) -> Outcome {
+        if let Err(e) = crate::input_drive::ensure_foreground_target(hwnd) {
+            return Outcome::Failed(e);
+        }
+        if is_browser {
+            // For Chromium/browser ARIA combobox & contenteditable fields, always click the
+            // visible center to focus reliably so web framework input events fire.
+            let Some((cx, cy)) = rect_center(&el.rect) else {
+                return Outcome::Failed("element has empty bounds".into());
+            };
+            match self.uia.hit_test(hwnd, &el.key, cx, cy, &self.policy) {
+                Ok(true) => {}
+                Ok(false) => return Outcome::Failed("covered".into()),
+                Err(UiaError::Timeout(t)) => return Outcome::Unknown(t),
+                Err(UiaError::Failed(e)) => return Outcome::Failed(e),
+            }
+            if let Err(e) = crate::input_drive::click_at(hwnd, cx, cy, false, false, cancel) {
+                return Outcome::Failed(e);
+            }
+            let typed = crate::input_drive::replace_text_in_browser_via_drive(hwnd, text, cancel);
+            return crate::model::classify_drive_typing_outcome(typed);
+        }
+
+        // Non-browser Drive fallback: focus via UIA SetFocus (or click if needed), Ctrl+A, BackSpace, type.
+        let focused = self.uia.focus_element(hwnd, &el.key, &self.policy);
+        if let Err(UiaError::Timeout(t)) = focused {
+            return Outcome::Unknown(t);
+        }
+        if focused.is_err() {
+            let Some((cx, cy)) = rect_center(&el.rect) else {
+                return Outcome::Failed("element cannot be focused or clicked".into());
+            };
+            match self.uia.hit_test(hwnd, &el.key, cx, cy, &self.policy) {
+                Ok(true) => {}
+                Ok(false) => return Outcome::Failed("covered".into()),
+                Err(UiaError::Timeout(t)) => return Outcome::Unknown(t),
+                Err(UiaError::Failed(e)) => return Outcome::Failed(e),
+            }
+            if let Err(e) = crate::input_drive::click_at(hwnd, cx, cy, false, false, cancel) {
+                return Outcome::Failed(e);
+            }
+        }
+        let typed = crate::input_drive::replace_text_via_drive(hwnd, text, cancel);
+        crate::model::classify_drive_typing_outcome(typed)
+    }
+
+    #[cfg(windows)]
     fn perform_set_text(
         &mut self,
         element_id: u32,
@@ -638,42 +698,41 @@ impl WindowsBackend {
             Err(e) => return Outcome::Failed(e),
         };
         let before_fp = snapshot_fingerprint(snapshot);
+        let is_browser = is_browser_app(&snapshot.app);
 
-        // Background/UIA-first: ValuePattern::SetValue without stealing focus.
+        // Browser processes in Drive mode NEVER trust Chromium ValuePattern blindly.
+        if crate::model::should_prefer_drive_typing_for_set_text(&snapshot.app, mode) {
+            return self.type_into_element_via_drive(hwnd, el, text, true, cancel);
+        }
+
+        // Background mode (or native non-browser Drive fast-path): try ValuePattern / WM_SETTEXT first.
         match self.uia.set_value(hwnd, &el.key, text, &self.policy) {
-            Ok(note) => self.finish_mutating_action(before_fp, note, cancel),
+            Ok(note) => {
+                if mode == Mode::Drive {
+                    // Verify readback actually changed; if not, fall through IMMEDIATELY in the
+                    // same step to real click + Ctrl+A + BackSpace + typing instead of NoChange.
+                    let after_val = self
+                        .uia
+                        .read_value(hwnd, &el.key, &self.policy)
+                        .ok()
+                        .flatten();
+                    if crate::model::value_readback_matches(
+                        el.value.as_deref(),
+                        after_val.as_deref(),
+                        text,
+                    ) {
+                        return Outcome::Done(note);
+                    }
+                    return self.type_into_element_via_drive(hwnd, el, text, is_browser, cancel);
+                }
+                self.finish_mutating_action(before_fp, note, cancel)
+            }
             Err(UiaError::Timeout(msg)) => Outcome::Unknown(msg),
             Err(UiaError::Failed(msg)) => {
                 if mode != Mode::Drive {
                     return Outcome::Failed(msg);
                 }
-                if let Err(e) = crate::input_drive::ensure_foreground_target(hwnd) {
-                    return Outcome::Failed(e);
-                }
-                // Drive fallback: focus element (via UIA SetFocus, or click if needed), Ctrl+A, chunked Unicode typing.
-                let focused = self.uia.focus_element(hwnd, &el.key, &self.policy);
-                if let Err(UiaError::Timeout(t)) = focused {
-                    return Outcome::Unknown(t);
-                }
-                if focused.is_err() {
-                    let Some((cx, cy)) = rect_center(&el.rect) else {
-                        return Outcome::Failed("element cannot be focused or clicked".into());
-                    };
-                    match self.uia.hit_test(hwnd, &el.key, cx, cy, &self.policy) {
-                        Ok(true) => {}
-                        Ok(false) => return Outcome::Failed("covered".into()),
-                        Err(UiaError::Timeout(t)) => return Outcome::Unknown(t),
-                        Err(UiaError::Failed(e)) => return Outcome::Failed(e),
-                    }
-                    if let Err(e) = crate::input_drive::click_at(hwnd, cx, cy, false, false, cancel)
-                    {
-                        return Outcome::Failed(e);
-                    }
-                }
-                if let Err(e) = crate::input_drive::replace_text_via_drive(hwnd, text, cancel) {
-                    return Outcome::Failed(e);
-                }
-                self.finish_mutating_action(before_fp, "typed via SendInput".into(), cancel)
+                self.type_into_element_via_drive(hwnd, el, text, is_browser, cancel)
             }
         }
     }

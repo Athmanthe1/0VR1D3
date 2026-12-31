@@ -548,7 +548,11 @@ fn is_usable_nvidia_model(id: &str, active: Option<bool>) -> bool {
 
 fn groq_model_rank(id: &str) -> (u8, String) {
     let lower = id.to_lowercase();
-    let tier = if lower.starts_with("llama-")
+    let tier = if lower.contains("gpt-oss-120b") {
+        0
+    } else if lower.contains("gpt-oss-20b") {
+        2
+    } else if lower.starts_with("llama-")
         || lower.starts_with("meta-llama/")
         || lower.starts_with("openai/")
         || lower.starts_with("qwen/")
@@ -557,16 +561,21 @@ fn groq_model_rank(id: &str) -> (u8, String) {
         || lower.starts_with("mixtral")
         || lower.starts_with("gemma")
     {
-        0
-    } else {
         1
+    } else {
+        3
     };
     (tier, lower)
 }
 
 fn nvidia_model_rank(id: &str) -> (u8, String) {
     let lower = id.to_lowercase();
-    let tier = if lower.starts_with("meta/llama-3.3")
+    let is_vl = openai_supports_vision(&lower);
+    let tier = if is_vl {
+        // Keep heavy VL models available (especially for vision turns) but behind fast text models
+        // during default text-list ordering.
+        2
+    } else if lower.starts_with("meta/llama-3.3")
         || lower.starts_with("meta/llama-3.1")
         || lower.starts_with("nvidia/llama-3")
         || lower.starts_with("nvidia/nemotron")
@@ -581,7 +590,7 @@ fn nvidia_model_rank(id: &str) -> (u8, String) {
     {
         1
     } else {
-        2
+        3
     };
     (tier, lower)
 }

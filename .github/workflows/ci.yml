@@ -49,6 +49,9 @@ jobs:
       - name: Type-check frontend
         run: npx tsc --noEmit
 
+      - name: Run frontend UI tests
+        run: npm test
+
       - name: Build frontend
         run: npm run build
 
@@ -86,6 +89,9 @@ jobs:
 
       - name: Type-check frontend
         run: npx tsc --noEmit
+
+      - name: Run frontend UI tests
+        run: npm test
 
       - name: Build frontend
         run: npm run build

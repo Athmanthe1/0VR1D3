@@ -7,9 +7,10 @@
 
 use crate::input_math::is_win32_edit_class;
 use crate::model::{
-    control_type_to_role, filter_external_hwnd, finalize_snapshot, intersect_rects,
-    is_window_blocked, select_prioritized_elements, should_keep_element, ObservedCandidate,
-    WindowInfo, MAX_ELEMENTS, MAX_WALK_NODES, UIA_TIMEOUT_MS,
+    control_type_to_role, evaluate_hit_test, filter_external_window, finalize_snapshot,
+    intersect_rects, is_own_window_process, is_window_blocked, select_prioritized_elements,
+    should_keep_element, should_query_text_pattern, ObservedCandidate, WindowInfo, MAX_ELEMENTS,
+    MAX_VALUE_CHARS, MAX_WALK_NODES, UIA_TIMEOUT_MS,
 };
 use exec_core::policy::Config as PolicyConfig;
 use exec_core::types::{Direction, Element, Rect, Snapshot};
@@ -46,29 +47,27 @@ use windows::Win32::UI::Accessibility::{
     CUIAutomation, ExpandCollapseState_Expanded, IUIAutomation, IUIAutomationCacheRequest,
     IUIAutomationCondition, IUIAutomationElement, IUIAutomationExpandCollapsePattern,
     IUIAutomationInvokePattern, IUIAutomationScrollPattern, IUIAutomationSelectionItemPattern,
-    IUIAutomationTogglePattern, IUIAutomationValuePattern, ScrollAmount_LargeDecrement,
-    ScrollAmount_LargeIncrement, ScrollAmount_NoAmount, TreeScope_Children, TreeScope_Element,
-    UIA_AriaRolePropertyId, UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId,
-    UIA_ExpandCollapsePatternId, UIA_HasKeyboardFocusPropertyId, UIA_InvokePatternId,
-    UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId,
-    UIA_LocalizedControlTypePropertyId, UIA_NamePropertyId, UIA_RuntimeIdPropertyId,
-    UIA_ScrollPatternId, UIA_SelectionItemPatternId, UIA_TogglePatternId, UIA_ValuePatternId,
-    UIA_ValueValuePropertyId,
+    IUIAutomationTextPattern, IUIAutomationTogglePattern, IUIAutomationValuePattern,
+    ScrollAmount_LargeDecrement, ScrollAmount_LargeIncrement, ScrollAmount_NoAmount,
+    TreeScope_Children, TreeScope_Element, UIA_AriaRolePropertyId, UIA_BoundingRectanglePropertyId,
+    UIA_ControlTypePropertyId, UIA_ExpandCollapsePatternId, UIA_HasKeyboardFocusPropertyId,
+    UIA_InvokePatternId, UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId,
+    UIA_IsPasswordPropertyId, UIA_LocalizedControlTypePropertyId, UIA_NamePropertyId,
+    UIA_RuntimeIdPropertyId, UIA_ScrollPatternId, UIA_SelectionItemPatternId, UIA_TextPatternId,
+    UIA_TogglePatternId, UIA_ValuePatternId, UIA_ValueValuePropertyId,
 };
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, BringWindowToTop, EnumChildWindows, EnumWindows, GetAncestor,
-    GetClassNameW, GetClientRect, GetForegroundWindow, GetLastActivePopup, GetSystemMetrics,
-    GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, SendMessageTimeoutW,
-    SetForegroundWindow, SetWindowDisplayAffinity, SetWindowPos, ShowWindow, WindowFromPoint,
-    GA_ROOT, GWL_EXSTYLE, GW_ENABLEDPOPUP, GW_OWNER, HWND_NOTOPMOST, HWND_TOPMOST,
-    SMTO_ABORTIFHUNG, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_RESTORE, SW_SHOW, WDA_EXCLUDEFROMCAPTURE,
-    WM_SETTEXT, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    BringWindowToTop, EnumChildWindows, EnumWindows, GetAncestor, GetClassNameW, GetClientRect,
+    GetForegroundWindow, GetLastActivePopup, GetSystemMetrics, GetWindow, GetWindowLongPtrW,
+    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsHungAppWindow,
+    IsIconic, IsWindow, IsWindowVisible, SendMessageTimeoutW, SetForegroundWindow,
+    SetWindowDisplayAffinity, ShowWindow, WindowFromPoint, GA_ROOT, GWL_EXSTYLE, GW_ENABLEDPOPUP,
+    GW_OWNER, SMTO_ABORTIFHUNG, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN, SW_RESTORE, WDA_EXCLUDEFROMCAPTURE, WM_SETTEXT, WS_EX_TOOLWINDOW,
 };
 
 use crate::model::VirtualDesktop;
@@ -447,7 +446,7 @@ pub fn window_info_for_hwnd(hwnd_raw: isize, index: u32) -> WindowInfo {
         }
     }
 
-    let own_window = pid == own_pid;
+    let own_window = is_own_window_process(&app, pid, own_pid);
     let title = window_title(hwnd);
     WindowInfo {
         index,
@@ -474,6 +473,7 @@ pub fn is_valid_window_hwnd(hwnd_raw: isize) -> bool {
 }
 
 /// Return the currently focused external (non-0VR1D3) top-level HWND, if any.
+/// Rejects both our own PID AND any window whose executable is `"ovr1d3.exe"`.
 pub fn capture_foreground_external_hwnd() -> Option<isize> {
     let own_pid = unsafe { GetCurrentProcessId() };
     let fg_raw = unsafe { GetForegroundWindow() };
@@ -482,12 +482,12 @@ pub fn capture_foreground_external_hwnd() -> Option<isize> {
     }
     let root = unsafe { GetAncestor(fg_raw, GA_ROOT) };
     let candidate = if !root.is_invalid() { root } else { fg_raw };
-    let cand_pid = window_pid(candidate);
-    let raw = filter_external_hwnd(candidate.0 as isize, cand_pid, own_pid)?;
-    if !is_valid_window(raw) {
+    let raw_cand = candidate.0 as isize;
+    if !is_valid_window(raw_cand) {
         return None;
     }
-    Some(raw)
+    let info = window_info_for_hwnd(raw_cand, 0);
+    filter_external_window(raw_cand, &info.app, info.pid, own_pid)
 }
 
 fn is_hwnd_owned_by(hwnd: HWND, owner_target: HWND) -> bool {
@@ -644,48 +644,57 @@ pub fn enumerate_windows() -> Result<Vec<WindowInfo>, String> {
     .map_err(|e| format!("EnumWindows failed: {e}"))?;
 
     let mut result = Vec::with_capacity(hwnds.len());
-    for (idx, hwnd_raw) in hwnds.into_iter().enumerate() {
-        result.push(window_info_for_hwnd(hwnd_raw, (idx + 1) as u32));
+    for hwnd_raw in hwnds {
+        let info = window_info_for_hwnd(hwnd_raw, (result.len() + 1) as u32);
+        // Never expose 0VR1D3's own windows (by PID OR `"ovr1d3.exe"` name) in list_windows.
+        if info.own_window {
+            continue;
+        }
+        result.push(info);
     }
     Ok(result)
 }
 
-/// Pick the active foreground root window, skipping 0VR1D3's own windows.
+/// Pick the active foreground root window, skipping 0VR1D3's own windows (by PID and name).
 /// Falls back to the topmost non-own visible window when 0VR1D3's CommandBar/Orb has focus.
 pub fn pick_target_hwnd(current_target: Option<isize>) -> Result<isize, String> {
     ensure_desktop_accessible()?;
-    let own_pid = unsafe { GetCurrentProcessId() };
     let fg_raw = unsafe { GetForegroundWindow() };
 
     if !fg_raw.is_invalid() {
         let root = unsafe { GetAncestor(fg_raw, GA_ROOT) };
         let candidate = if !root.is_invalid() { root } else { fg_raw };
-        let cand_pid = window_pid(candidate);
+        let cand_raw = candidate.0 as isize;
+        let cand_info = window_info_for_hwnd(cand_raw, 1);
 
-        if cand_pid != 0 && cand_pid != own_pid {
+        if cand_info.pid != 0 && !cand_info.own_window {
             // Track initial target, or switch when a new dialog/window from the same app opens.
             if let Some(prev_raw) = current_target {
                 if is_valid_window(prev_raw) {
-                    if candidate.0 as isize == prev_raw {
+                    let prev_info = window_info_for_hwnd(prev_raw, 1);
+                    if !prev_info.own_window {
+                        if cand_raw == prev_raw {
+                            return Ok(prev_raw);
+                        }
+                        if cand_info.pid == prev_info.pid {
+                            return Ok(cand_raw);
+                        }
+                        // Keep existing task target even if the user glanced elsewhere temporarily.
                         return Ok(prev_raw);
                     }
-                    let prev_info = window_info_for_hwnd(prev_raw, 1);
-                    let cand_info = window_info_for_hwnd(candidate.0 as isize, 1);
-                    if cand_info.pid == prev_info.pid {
-                        return Ok(candidate.0 as isize);
-                    }
-                    // Keep existing task target even if the user glanced elsewhere temporarily.
-                    return Ok(prev_raw);
                 }
             }
-            return Ok(candidate.0 as isize);
+            return Ok(cand_raw);
         }
     }
 
-    // 0VR1D3's own window has focus (or no foreground window): keep existing valid target.
+    // 0VR1D3's own window has focus (or no foreground window): keep existing valid non-own target.
     if let Some(prev_raw) = current_target {
         if is_valid_window(prev_raw) {
-            return Ok(prev_raw);
+            let prev_info = window_info_for_hwnd(prev_raw, 1);
+            if !prev_info.own_window {
+                return Ok(prev_raw);
+            }
         }
     }
 
@@ -743,35 +752,53 @@ fn is_foreground_matching(target: HWND) -> bool {
     target_pid != 0 && window_pid(actual) == target_pid
 }
 
-/// Bring `hwnd_raw` to the foreground (restoring if minimized) using safe Win32
-/// foreground activation (zero untagged `SendInput` / `keybd_event`) and verify the
-/// active window actually switched.
-pub fn focus_hwnd(hwnd_raw: isize) -> Result<(), String> {
+/// Public wrapper checking whether `target_hwnd_raw` (or an owned popup of its process)
+/// is currently the Windows foreground window.
+pub fn is_foreground_matching_hwnd(target_hwnd_raw: isize) -> bool {
+    if !is_valid_window(target_hwnd_raw) {
+        return false;
+    }
+    is_foreground_matching(HWND(target_hwnd_raw as *mut c_void))
+}
+
+/// Reliable Win11 foreground activation helper using hung-window-guarded
+/// `AttachThreadInput` inside an RAII scope guard, `BringWindowToTop`,
+/// `SetForegroundWindow`, and up to 400 ms foreground verification polling.
+///
+/// Returns `Ok(())` ONLY once `GetForegroundWindow()` is verified to match
+/// `target_hwnd_raw` (or an owned popup dialog of its process).
+pub fn force_foreground(target_hwnd_raw: isize) -> Result<(), String> {
     ensure_desktop_accessible()?;
-    if !is_valid_window(hwnd_raw) {
+    if !is_valid_window(target_hwnd_raw) {
         return Err("target window is no longer open".into());
     }
-    let hwnd = HWND(hwnd_raw as *mut c_void);
-    let target_pid = window_pid(hwnd);
+    let hwnd = HWND(target_hwnd_raw as *mut c_void);
+    if is_foreground_matching(hwnd) {
+        return Ok(());
+    }
+
     unsafe {
         if IsIconic(hwnd).as_bool() {
             let _ = ShowWindow(hwnd, SW_RESTORE);
         }
-        if is_foreground_matching(hwnd) {
-            return Ok(());
-        }
 
-        let _ = AllowSetForegroundWindow(target_pid);
         let cur_tid = GetCurrentThreadId();
         let fg = GetForegroundWindow();
-        let fg_tid = if !fg.is_invalid() {
+        // Hung-window safety guard: NEVER AttachThreadInput to a hung foreground app
+        // (would deadlock our thread with the unresponsive window's message queue).
+        let fg_tid = if !fg.is_invalid() && !IsHungAppWindow(fg).as_bool() {
             GetWindowThreadProcessId(fg, None)
         } else {
             0
         };
-        let target_tid = GetWindowThreadProcessId(hwnd, None);
+        let target_tid = if !IsHungAppWindow(hwnd).as_bool() {
+            GetWindowThreadProcessId(hwnd, None)
+        } else {
+            0
+        };
 
         {
+            // Scope guard guarantees immediate AttachThreadInput(..., false) even on panic.
             let _g1 = AttachThreadGuard::attach(cur_tid, fg_tid);
             let _g2 = if target_tid != fg_tid {
                 Some(AttachThreadGuard::attach(cur_tid, target_tid))
@@ -779,54 +806,28 @@ pub fn focus_hwnd(hwnd_raw: isize) -> Result<(), String> {
                 None
             };
             let _ = BringWindowToTop(hwnd);
-            let _ = ShowWindow(hwnd, SW_SHOW);
             let _ = SetForegroundWindow(hwnd);
-        }
-
-        if !is_foreground_matching(hwnd) {
-            // Last-resort Z-order nudge only for non-topmost windows so we never strip WS_EX_TOPMOST.
-            let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
-            if (ex_style & WS_EX_TOPMOST.0) == 0 {
-                let _ = SetWindowPos(
-                    hwnd,
-                    Some(HWND_TOPMOST),
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
-                );
-                let _ = SetWindowPos(
-                    hwnd,
-                    Some(HWND_NOTOPMOST),
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
-                );
-                let _ = SetForegroundWindow(hwnd);
-            }
         }
     }
 
-    let deadline = std::time::Instant::now() + Duration::from_millis(500);
+    let deadline = std::time::Instant::now() + Duration::from_millis(400);
     while std::time::Instant::now() < deadline {
         if is_foreground_matching(hwnd) {
             return Ok(());
         }
-        thread::sleep(Duration::from_millis(40));
+        thread::sleep(Duration::from_millis(25));
     }
 
     if is_foreground_matching(hwnd) {
         Ok(())
     } else {
-        let info = window_info_for_hwnd(hwnd_raw, 0);
-        Err(format!(
-            "failed to bring window to foreground: {} ({})",
-            info.title, info.app
-        ))
+        Err("could not bring target window to foreground".into())
     }
+}
+
+/// Bring `hwnd_raw` to the foreground via [`force_foreground`] and verify activation.
+pub fn focus_hwnd(hwnd_raw: isize) -> Result<(), String> {
+    force_foreground(hwnd_raw)
 }
 
 /// Extract a dotted runtime ID key string from a `SAFEARRAY` of `i32` without taking ownership.
@@ -900,6 +901,20 @@ fn cached_runtime_id_key(el: &IUIAutomationElement, fallback_idx: u32) -> String
     };
     let _guard = SafeArrayGuard(sa);
     key_from_safearray(sa).unwrap_or_else(|| format!("noid-{fallback_idx}"))
+}
+
+fn read_element_text_pattern(el: &IUIAutomationElement, max_chars: usize) -> Option<String> {
+    let pattern: IUIAutomationTextPattern =
+        unsafe { el.GetCurrentPatternAs(UIA_TextPatternId) }.ok()?;
+    let range = unsafe { pattern.DocumentRange() }.ok()?;
+    let bstr = unsafe { range.GetText(max_chars as i32) }.ok()?;
+    let s = String::from_utf16_lossy(&bstr);
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
 }
 
 fn read_cached_value_pattern(el: &IUIAutomationElement) -> Option<String> {
@@ -1078,14 +1093,22 @@ fn observe_on_mta_thread(
                     .or_else(|_| unsafe { node.CurrentName() })
                     .map(|b| String::from_utf16_lossy(&b))
                     .unwrap_or_default();
-                // Never read the value of a password field, even from the local cache.
-                let value = if is_password || password_unknown {
+                // Never read the value of a password field, even from the local cache or TextPattern.
+                let mut value = if is_password || password_unknown {
                     None
                 } else if matches!(role, "edit" | "combobox" | "document" | "text" | "spinner") {
                     read_cached_value_pattern(&node)
                 } else {
                     None
                 };
+                // Multi-line editors (Win11 Notepad, Gmail body) expose text via TextPattern
+                // when ValuePattern is absent or empty. Never query TextPattern on password fields.
+                let value_empty = value.as_deref().is_none_or(|v| v.trim().is_empty());
+                if should_query_text_pattern(role, is_password, password_unknown, value_empty) {
+                    if let Some(txt) = read_element_text_pattern(&node, MAX_VALUE_CHARS) {
+                        value = Some(txt);
+                    }
+                }
 
                 if should_keep_element(role, &name, value.as_deref(), is_password) {
                     let enabled = unsafe { node.CachedIsEnabled() }
@@ -1404,6 +1427,23 @@ fn focus_element_on_mta_thread(
     unsafe { el.SetFocus() }.map_err(|e| format!("UIA SetFocus failed: {e}"))
 }
 
+fn read_value_on_mta_thread(
+    automation: &IUIAutomation,
+    hwnd_raw: isize,
+    key: &str,
+    policy_cfg: &PolicyConfig,
+) -> Result<Option<String>, String> {
+    let hwnd = verify_target_allowed(hwnd_raw, policy_cfg)?;
+    let el = find_element_by_key(automation, hwnd, key)?;
+    ensure_not_password(&el)?;
+    let mut val = read_cached_value_pattern(&el);
+    let value_empty = val.as_deref().is_none_or(|v| v.trim().is_empty());
+    if value_empty {
+        val = read_element_text_pattern(&el, MAX_VALUE_CHARS);
+    }
+    Ok(val)
+}
+
 fn hit_test_on_mta_thread(
     automation: &IUIAutomation,
     hwnd_raw: isize,
@@ -1415,7 +1455,7 @@ fn hit_test_on_mta_thread(
     let target_hwnd = verify_target_allowed(hwnd_raw, policy_cfg)?;
     let pt = POINT { x, y };
 
-    // Fast Win32 check: make sure another window is not covering the point.
+    // Fast Win32 check: make sure another process's window is not covering the point.
     let win_at_pt = unsafe { WindowFromPoint(pt) };
     if win_at_pt.is_invalid() {
         return Ok(false);
@@ -1426,36 +1466,77 @@ fn hit_test_on_mta_thread(
     } else {
         win_at_pt
     };
-    if actual_root != target_hwnd {
+    let same_root_or_owned = if actual_root == target_hwnd {
+        true
+    } else {
         let target_pid = window_pid(target_hwnd);
         let actual_pid = window_pid(actual_root);
-        if target_pid == 0 || actual_pid != target_pid {
-            return Ok(false);
-        }
+        target_pid != 0 && actual_pid == target_pid
+    };
+    if !evaluate_hit_test(same_root_or_owned, true, false, false) {
+        return Ok(false);
     }
 
     if target_key.is_empty() || target_key.starts_with("noid-") {
         return Ok(false);
     }
 
-    // Walk up from ElementFromPoint along ControlViewWalker to confirm hit element is target or descendant.
+    // Walk up from ElementFromPoint along ControlViewWalker (target or descendant),
+    // and also allow ancestor OR overlapping rect strictly inside the same target window
+    // so Chromium nested ARIA combobox/edit/text controls never false-positive as "covered".
     let hit = unsafe { automation.ElementFromPoint(pt) }
         .map_err(|e| format!("ElementFromPoint failed: {e}"))?;
     let walker = unsafe { automation.ControlViewWalker() }
         .map_err(|e| format!("ControlViewWalker failed: {e}"))?;
 
-    let mut current = Some(hit);
+    let mut is_target_or_descendant = false;
+    let mut current = Some(hit.clone());
     for _ in 0..32 {
         let Some(node) = current.take() else {
             break;
         };
         let key = cached_runtime_id_key(&node, 0);
         if key == target_key {
-            return Ok(true);
+            is_target_or_descendant = true;
+            break;
         }
         current = unsafe { walker.GetParentElement(&node) }.ok();
     }
-    Ok(false)
+    if evaluate_hit_test(same_root_or_owned, is_target_or_descendant, false, false) {
+        return Ok(true);
+    }
+
+    let hit_key = cached_runtime_id_key(&hit, 0);
+    let mut is_ancestor_of_target = false;
+    let mut overlaps_in_same_window = false;
+    if let Ok(target_el) = find_element_by_key(automation, target_hwnd, target_key) {
+        let mut cur_t = unsafe { walker.GetParentElement(&target_el) }.ok();
+        for _ in 0..32 {
+            let Some(node) = cur_t.take() else {
+                break;
+            };
+            if cached_runtime_id_key(&node, 0) == hit_key {
+                is_ancestor_of_target = true;
+                break;
+            }
+            cur_t = unsafe { walker.GetParentElement(&node) }.ok();
+        }
+        if !is_ancestor_of_target {
+            if let (Ok(hit_r), Ok(tgt_r)) = (
+                unsafe { hit.CurrentBoundingRectangle() }.map(rect_from_win32),
+                unsafe { target_el.CurrentBoundingRectangle() }.map(rect_from_win32),
+            ) {
+                overlaps_in_same_window = intersect_rects(&hit_r, &tgt_r).is_some();
+            }
+        }
+    }
+
+    Ok(evaluate_hit_test(
+        same_root_or_owned,
+        is_target_or_descendant,
+        is_ancestor_of_target,
+        overlaps_in_same_window,
+    ))
 }
 
 enum WorkerRequest {
@@ -1506,6 +1587,13 @@ enum WorkerRequest {
     },
     FocusedKey {
         hwnd: isize,
+        blocked_apps: Vec<String>,
+        blocked_title_words: Vec<String>,
+        reply: mpsc::Sender<Result<Option<String>, String>>,
+    },
+    ReadValue {
+        hwnd: isize,
+        key: String,
         blocked_apps: Vec<String>,
         blocked_title_words: Vec<String>,
         reply: mpsc::Sender<Result<Option<String>, String>>,
@@ -1646,6 +1734,23 @@ fn spawn_worker() -> mpsc::Sender<WorkerRequest> {
                         };
                         let res = match &automation {
                             Ok(uia) => focused_element_key_on_mta_thread(uia, hwnd, &policy_cfg),
+                            Err(err) => Err(err.clone()),
+                        };
+                        let _ = reply.send(res);
+                    }
+                    WorkerRequest::ReadValue {
+                        hwnd,
+                        key,
+                        blocked_apps,
+                        blocked_title_words,
+                        reply,
+                    } => {
+                        let policy_cfg = PolicyConfig {
+                            blocked_apps,
+                            blocked_title_words,
+                        };
+                        let res = match &automation {
+                            Ok(uia) => read_value_on_mta_thread(uia, hwnd, &key, &policy_cfg),
                             Err(err) => Err(err.clone()),
                         };
                         let _ = reply.send(res);
@@ -1843,6 +1948,24 @@ impl UiaWorker {
         let words = policy_cfg.blocked_title_words.clone();
         self.send_and_wait("focused_element_key", |reply| WorkerRequest::FocusedKey {
             hwnd,
+            blocked_apps: apps.clone(),
+            blocked_title_words: words.clone(),
+            reply,
+        })
+    }
+
+    pub fn read_value(
+        &mut self,
+        hwnd: isize,
+        key: &str,
+        policy_cfg: &PolicyConfig,
+    ) -> Result<Option<String>, UiaError> {
+        let key_s = key.to_string();
+        let apps = policy_cfg.blocked_apps.clone();
+        let words = policy_cfg.blocked_title_words.clone();
+        self.send_and_wait("read_value", |reply| WorkerRequest::ReadValue {
+            hwnd,
+            key: key_s.clone(),
             blocked_apps: apps.clone(),
             blocked_title_words: words.clone(),
             reply,

@@ -662,31 +662,69 @@ impl QuotaTracker {
             _ => 1.0,
         };
 
-        // Dense web-app turns (>= 1,500 est. tokens) prefer high-TPM providers over small 8K-TPM buckets.
+        // Dense web-app turns (>= 1,500 est. tokens) prefer high-TPM non-VL text providers
+        // over small 8K-TPM buckets, while keeping heavy VL models prioritized for vision turns.
+        let lower_model = model.to_ascii_lowercase();
+        let is_heavy_vl = lower_model.contains("super-vl")
+            || lower_model.contains("-vl-")
+            || lower_model.ends_with("-vl")
+            || lower_model.contains("vlm");
+        let is_fast_text =
+            lower_model.contains("gpt-oss-120b") || lower_model.contains("flash-lite");
+        let is_small_tool_model = lower_model.contains("gpt-oss-20b");
+
         let dense = estimated_prompt_tokens >= DENSE_PROMPT_TOKENS;
         let provider_fit = if has_image {
-            match provider {
+            let vl_boost = if is_heavy_vl { 1.25 } else { 1.0 };
+            let base = match provider {
                 Provider::Gemini => 1.35,
-                Provider::NvidiaNim => 1.15,
+                Provider::NvidiaNim => 1.20,
                 Provider::Groq => 0.90,
-            }
+            };
+            base * vl_boost
         } else if dense {
             let small_bucket = live.limit_tokens.is_some_and(|lim| lim <= 12_000);
-            if small_bucket {
+            let base = if small_bucket {
                 0.45
             } else {
                 match provider {
-                    Provider::NvidiaNim => 1.25,
-                    Provider::Gemini => 1.25,
-                    Provider::Groq => 0.60,
+                    Provider::Gemini => 1.30,
+                    Provider::NvidiaNim => 1.15,
+                    Provider::Groq => 0.70,
                 }
-            }
+            };
+            let model_fit = if is_heavy_vl {
+                0.55
+            } else if is_fast_text {
+                1.30
+            } else if is_small_tool_model {
+                0.60
+            } else {
+                1.0
+            };
+            base * model_fit
         } else if prefer_fastest_text {
-            match provider {
+            let base = match provider {
                 Provider::Groq => 1.25,
-                Provider::NvidiaNim => 1.10,
-                Provider::Gemini => 1.00,
-            }
+                Provider::Gemini => 1.10,
+                Provider::NvidiaNim => 1.00,
+            };
+            let model_fit = if is_heavy_vl {
+                0.50
+            } else if is_fast_text {
+                1.35
+            } else if is_small_tool_model {
+                0.55
+            } else {
+                1.0
+            };
+            base * model_fit
+        } else if is_heavy_vl {
+            0.55
+        } else if is_fast_text {
+            1.25
+        } else if is_small_tool_model {
+            0.60
         } else {
             1.0
         };

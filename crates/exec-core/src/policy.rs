@@ -16,7 +16,7 @@ impl Default for Config {
     fn default() -> Self {
         let v = |s: &[&str]| s.iter().map(|x| x.to_string()).collect();
         Config {
-            // Shells and password managers. The user can add to this list.
+            // Shells, password managers, and 0VR1D3 itself. The user can add to this list.
             blocked_apps: v(&[
                 "cmd.exe",
                 "powershell.exe",
@@ -31,6 +31,7 @@ impl Default for Config {
                 "keepassxc.exe",
                 "1password.exe",
                 "bitwarden.exe",
+                "ovr1d3.exe",
             ]),
             blocked_title_words: v(&["netbanking", "net banking", "password manager"]),
         }

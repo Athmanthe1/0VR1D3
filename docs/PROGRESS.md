@@ -508,3 +508,40 @@ Fixed all 5 bugs surfaced by real Gmail + M7 v3 testing and added a zero-hard-co
 - `npx tsc --noEmit`: **PASS** (`No errors found`)
 - `npm run build`: **PASS** (`vite v8.4.6` built in `215ms`; `dist/assets/index-CW5kRPID.js 373.00 kB`)
 - All new `#[cfg(windows)]` APIs verified directly against `windows-0.101.0` crate source; Windows MSVC CI build and physical Gmail/M7 v4 re-test pending push.
+
+### Step 7 Round-5 Fixes (M7 v4 7/10 → Settings Scroll, Gmail `set_text`, Win11 Foreground Lock, `ovr1d3.exe` Self-Block, `TextPattern` & UI Test Suite)
+Fixed all 6 concrete bugs surfaced by M7 v4 (`7/10`) and real Gmail Compose testing, plus added automated frontend UI pre-testing wired into CI:
+1. **Fix 1 — Settings UI scroll & multi-window layout audit (`src/`, `src-tauri/`):**
+   - Removed global `overflow: hidden` from `html, body, #root` in `src/index.css` and scoped it strictly to `data-window="orb"` (set in `src/App.tsx`). Added `.matte-scroll` dark scrollbar styling (`scrollbar-gutter: stable`, `#27272a` thumb on `#0f0f11` track).
+   - Wrapped `SettingsWindow` in `<div data-testid="settings-scroll-container" className="matte-scroll h-screen w-screen overflow-y-auto overflow-x-hidden bg-[#0F0F11]">` with all 4 sections from `interface.md` §7 (`Providers & API Keys` incl. Smart Auto/Suggest Best Models, `Voice & Hotkeys` Step 8 preview, `Safety & Blocked Apps` incl. `ovr1d3.exe`, and `Recipes & History`). Verified `SettingsWindow` in `src-tauri/src/lib.rs` has `resizable: true` and `min_inner_size(640.0, 480.0)`.
+   - Made `CommandBarWindow` execution/error drawers scrollable (`max-h-48 overflow-y-auto`, `break-words`) so long errors never clip input/Stop/Resume; made `ApprovalCardWindow` flex-col with a scrollable details inset (`max-h-40 overflow-y-auto`, `break-words`) so `Cancel (Esc)` and `Approve Action` stay permanently visible; kept `VoiceOrb` strictly `overflow-hidden`.
+2. **Fix 2 — Gmail Compose `set_text` & Chromium hit-test (`crates/windows-backend`, `crates/exec-core`):**
+   - Added pure helpers in `model.rs`: `should_prefer_drive_typing_for_set_text`, `classify_drive_typing_outcome`, `value_readback_matches`, and `evaluate_hit_test`.
+   - For browser processes (`chrome.exe`, `brave.exe`, `msedge.exe`, `firefox.exe`, etc.) in `Mode::Drive`, `perform_set_text` skips `ValuePattern::SetValue`, ensures `force_foreground`, clicks element center, waits 60 ms, sends `Ctrl+A` (50 ms settle), `BackSpace` (40 ms settle), types via tagged VK/Unicode typer (`replace_text_in_browser_via_drive`), and returns `Outcome::Done("typed into focused control")` (no false `NoChange`).
+   - For non-browser native apps in `Mode::Drive`, reads back value (`read_value` via `ValuePattern`/`TextPattern`) after `ValuePattern`/`WM_SETTEXT`; if unchanged, falls through immediately in the same step to real click + `Ctrl+A` + `BackSpace` + typing. `Mode::Background` stays strictly UIA-only.
+   - Updated `hit_test_on_mta_thread` to reject foreign-process windows via `WindowFromPoint` + `GetAncestor(GA_ROOT)`, while allowing same-window targets, descendants, ancestors, and overlapping rects (fixing Chromium nested ARIA `combobox`/`edit`/`text` false-positive `"covered"` rejections).
+   - Updated `exec_core::engine::run` to emit failure/skip/block/refusal reasons via `human.notify(...)` and include the exact last reason in `TaskResult::Failed("three failures in a row: ...")`.
+3. **Fix 3 — Reliable Win11 foreground activation (`crates/windows-backend`, `src-tauri`, `m7_planner_bench.rs`):**
+   - Implemented `force_foreground(target_hwnd)` with `IsIconic` -> `ShowWindow(SW_RESTORE)`, **hung-window safety guard** (`!IsHungAppWindow(fg)` / `!IsHungAppWindow(hwnd)` before `AttachThreadInput`), RAII `AttachThreadGuard` immediate detach, `BringWindowToTop`, `SetForegroundWindow`, and 400 ms verification polling (25 ms interval). Verified every signature directly against `windows-0.101.0` source.
+   - Wired `force_foreground` into `focus_hwnd`, `ensure_foreground_target` (one automatic retry with mouse grace before failing `Drive` `Click`/`SetText`/`ClickPoint`/`PressKeys`), `src-tauri` `restore_target_focus_after_ui`, and `m7_planner_bench.rs` post-approval/post-resume handoffs (`wait_release_for_handoff` -> `force_foreground` -> `resume_for_handoff`).
+4. **Fix 4 — Unconditional `ovr1d3.exe` self-block (`crates/exec-core`, `crates/windows-backend`):**
+   - Added `"ovr1d3.exe"` to `exec_core::policy::Config::default().blocked_apps`.
+   - Added `is_own_window_process` and `filter_external_window` matching either `pid == own_pid` or `app.eq_ignore_ascii_case("ovr1d3.exe")`.
+   - Excluded `own_window == true` windows from `enumerate_windows` (`list_windows`), `capture_foreground_external_hwnd`, `pick_target_hwnd`, and `m7_planner_bench.rs` pre-targeting so neither `ovr1d3.exe` nor `m7_planner_bench.exe` can list, target, or click any 0VR1D3 window.
+5. **Fix 5 — UIA `TextPattern` fallback, M7 Tasks 2–4 polish & smarter text-vs-vision ranking (`crates/windows-backend`, `crates/planner`, `m7_planner_bench.rs`):**
+   - Added `should_query_text_pattern` and `read_element_text_pattern` (`IUIAutomationTextPattern::DocumentRange().GetText(200)`) in `observe_on_mta_thread` for non-password `document` and `edit` elements when `ValuePattern` is absent/empty (strictly skipped when `is_password || password_unknown`).
+   - Clarified M7 Task 2 goal (leave Notepad open without saving/closing and finish once text appears); ensured Task 3 (`Guide`) launches/pre-locks Notepad so it never sees blocked `windowsterminal.exe`; kept Task 4 (`DryRun`) strictly off blocked windows and `ovr1d3.exe`.
+   - Updated `QuotaTracker::score_candidate`, `groq_model_rank`, and `nvidia_model_rank` so heavy VL models (`nemotron-*-vl-*`) prioritize **vision** turns (`has_image == true`), while plain/dense **text** turns rank `groq/openai/gpt-oss-120b` and `gemini-*-flash-lite` ahead of heavy VL models and `groq/openai/gpt-oss-20b`.
+6. **Fix 6 — Automated pre-testing (`vitest` + `@testing-library/react` + `jsdom`) & CI wiring (`.github/workflows/ci.yml`):**
+   - Installed `vitest`, `@testing-library/react`, `@testing-library/jest-dom`, and `jsdom` via `npm install -D` (`0 vulnerabilities`, locked `package-lock.json`, no `--legacy-peer-deps`).
+   - Added `vitest.config.ts`, `src/test/setup.ts`, `src/test/ui.test.tsx`, `"test": "vitest run"` in `package.json`, and `npm test` in both `linux-check` and `windows-build` CI jobs.
+   - Added 7 new Rust unit tests across `exec-core` (2), `windows-backend` (4), and `planner` (1) plus 3 frontend UI layout/scroll/safety tests in Vitest.
+
+#### Verification Summary (Linux Host — Fedora 45)
+- `cargo fmt --all -- --check`: **PASS**
+- `cargo clippy --workspace --all-targets -- -D warnings`: **PASS** (`0` warnings)
+- `cargo test --workspace`: **PASS** (**96 passed; 0 failed** — `exec-core`: 17, `ovr1d3_lib`: 2, `planner`: 36, `windows-backend`: 41, doc-tests: 0)
+- `npx tsc --noEmit`: **PASS**
+- `npm test`: **PASS** (**3 passed; 0 failed**, Vitest v5.1.2, 719ms)
+- `npm run build`: **PASS** (`vite v8.4.6` built in 222ms; `dist/assets/index-Df0qpv48.js 376.25 kB`)
+- All Win32 APIs (`IsHungAppWindow`, `AttachThreadInput`, `BringWindowToTop`, `ShowWindow`, `GetAncestor`, `UIA_TextPatternId`, `IUIAutomationTextPattern`, `DocumentRange`, `GetText`, etc.) verified directly against unpacked `windows-0.101.0` crate source; Windows MSVC CI build and physical Gmail/M7 re-test pending push.

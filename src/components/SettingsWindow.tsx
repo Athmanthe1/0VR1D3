@@ -29,6 +29,8 @@ export function SettingsWindow() {
 
   useEffect(() => {
     document.body.classList.add("settings-surface");
+    document.documentElement.dataset.window = "settings";
+    document.body.dataset.window = "settings";
     let mounted = true;
     void ipc.getAppState().then((snap) => {
       if (!mounted) return;
@@ -218,7 +220,11 @@ export function SettingsWindow() {
   }
 
   return (
-    <main className="mx-auto max-w-2xl space-y-6 p-6 text-[var(--text-primary)]">
+    <div
+      data-testid="settings-scroll-container"
+      className="matte-scroll h-screen w-screen overflow-y-auto overflow-x-hidden bg-[#0F0F11]"
+    >
+      <main className="mx-auto min-h-0 max-w-2xl space-y-6 p-6 pb-10 text-[var(--text-primary)]">
       <header className="flex items-end justify-between border-b border-[var(--border-hairline)] pb-4">
         <div>
           <h1 className="text-[16px] font-semibold tracking-tight">Settings</h1>
@@ -569,23 +575,70 @@ export function SettingsWindow() {
         </p>
       </section>
 
-      {/* Section 2: Read-Only Safety Summary */}
-      <section className="space-y-2 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-5">
-        <h2 className="text-[14px] font-medium">Locked Safety Guarantees</h2>
+      {/* Section 2: Voice & Hotkeys */}
+      <section
+        aria-labelledby="settings-voice-heading"
+        className="space-y-3 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-5"
+      >
+        <div className="flex items-center justify-between gap-2">
+          <div>
+            <h2 id="settings-voice-heading" className="text-[14px] font-medium">
+              Voice & Hotkeys
+            </h2>
+            <p className="mt-0.5 text-[12px] text-[var(--text-secondary)]">
+              Push-to-talk (Groq Whisper + Gemini fallback) and Windows TTS arrive in Step 8.
+            </p>
+          </div>
+          <span className="font-mono-code shrink-0 rounded border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2 py-0.5 text-[10px] text-[var(--text-muted)]">
+            Step 8
+          </span>
+        </div>
+        <dl className="grid grid-cols-1 gap-2 border-t border-[var(--border-hairline)] pt-3 text-[12px] sm:grid-cols-2">
+          <div className="flex items-center justify-between rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2">
+            <dt className="text-[var(--text-secondary)]">Hold-to-talk</dt>
+            <dd className="font-mono-code text-[11px] text-[var(--text-primary)]">
+              Ctrl+Alt+Space
+            </dd>
+          </div>
+          <div className="flex items-center justify-between rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2">
+            <dt className="text-[var(--text-secondary)]">Emergency Stop</dt>
+            <dd className="font-mono-code text-[11px] text-[var(--accent-primary)]">
+              Esc ×2
+            </dd>
+          </div>
+        </dl>
+      </section>
+
+      {/* Section 3: Safety & Blocked Apps */}
+      <section
+        aria-labelledby="settings-safety-heading"
+        className="space-y-3 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-5"
+      >
+        <h2 id="settings-safety-heading" className="text-[14px] font-medium">
+          Safety & Blocked Apps
+        </h2>
         <ul className="space-y-1.5 text-[12px] text-[var(--text-secondary)]">
           <li>API keys never leave Rust or get written to JSON, .env, or browser storage.</li>
           <li>Esc twice cancels immediately; Send, Delete, Pay, and Install always require physical click approval.</li>
-          <li>Password fields, shells, password managers, elevated windows, and 0VR1D3 windows are hard-blocked.</li>
+          <li>Password fields, shells, password managers, elevated windows, and 0VR1D3 (ovr1d3.exe) are hard-blocked.</li>
         </ul>
+        <p className="border-t border-[var(--border-hairline)] pt-3 text-[11px] text-[var(--text-muted)]">
+          Default blocked processes include cmd.exe, powershell.exe, pwsh.exe, windowsterminal.exe, keepassxc.exe, 1password.exe, bitwarden.exe, and ovr1d3.exe.
+        </p>
       </section>
 
-      {/* Section 3: Local Task History (read-only JSONL written by Rust) */}
-      <section className="space-y-3 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-5">
+      {/* Section 4: Recipes & History (read-only JSONL written by Rust) */}
+      <section
+        aria-labelledby="settings-recipes-heading"
+        className="space-y-3 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-5"
+      >
         <div className="flex items-center justify-between gap-2">
           <div>
-            <h2 className="text-[14px] font-medium">Recent Runs</h2>
+            <h2 id="settings-recipes-heading" className="text-[14px] font-medium">
+              Recipes & History
+            </h2>
             <p className="mt-0.5 text-[12px] text-[var(--text-secondary)]">
-              Stored locally on disk with secrets and blocked window titles redacted.
+              Local task history with secrets and blocked window titles redacted. Saved zero-AI recipes arrive in Step 10.
             </p>
           </div>
           {history.length > 0 && (
@@ -597,6 +650,10 @@ export function SettingsWindow() {
               Clear
             </button>
           )}
+        </div>
+
+        <div className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2.5 text-[12px] text-[var(--text-muted)]">
+          No saved recipes yet.
         </div>
 
         {history.length === 0 ? (
@@ -638,7 +695,7 @@ export function SettingsWindow() {
                     </span>
                   </div>
                 </div>
-                <p className="truncate text-[11px] text-[var(--text-secondary)]">
+                <p className="break-words text-[11px] text-[var(--text-secondary)]">
                   {entry.summary}
                 </p>
                 <div className="font-mono-code flex flex-wrap items-center gap-2 text-[10px] text-[var(--text-muted)]">
@@ -653,6 +710,7 @@ export function SettingsWindow() {
           </ul>
         )}
       </section>
-    </main>
+      </main>
+    </div>
   );
 }

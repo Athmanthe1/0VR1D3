@@ -27,7 +27,7 @@ pub mod wgc_capture;
 
 pub use backend::{
     capture_foreground_external_hwnd, describe_window_hwnd, enable_per_monitor_dpi_aware,
-    flush_stdin_buffer, focus_window_hwnd, get_window_rect, list_desktop_windows,
+    flush_stdin_buffer, focus_window_hwnd, force_foreground, get_window_rect, list_desktop_windows,
     set_window_exclude_from_capture, start_input_hooks, wait_release_for_handoff,
     wait_until_start_keys_released, InputHookHandle, WindowsBackend,
 };
@@ -41,11 +41,14 @@ pub use input_math::{
     TYPING_CHUNK_CHARS, UNICODE_CHAR_PACING_MS, VK_CHAR_PACING_MS,
 };
 pub use model::{
-    clip_element_to_viewport, compute_overlay_layout, element_priority_tier, filter_external_hwnd,
+    classify_drive_typing_outcome, clip_element_to_viewport, compute_overlay_layout,
+    element_priority_tier, evaluate_hit_test, filter_external_hwnd, filter_external_window,
     finalize_snapshot, format_overlay_label, format_window_list, intersect_rects, is_browser_app,
-    is_placeholder_browser_title, is_repetitive_row_role, is_url_handoff_ready, rect_center_in,
-    sanitize_element, scale_for_dpi, select_prioritized_elements, snapshot_contains_text,
-    snapshot_fingerprint, target_closed_snapshot, truncate_chars, url_host_hint,
+    is_own_window_process, is_placeholder_browser_title, is_repetitive_row_role,
+    is_url_handoff_ready, rect_center_in, sanitize_element, scale_for_dpi,
+    select_prioritized_elements, should_prefer_drive_typing_for_set_text,
+    should_query_text_pattern, snapshot_contains_text, snapshot_fingerprint,
+    target_closed_snapshot, truncate_chars, url_host_hint, value_readback_matches,
     window_matches_app_query, ObservedCandidate, OverlayLayout, VirtualDesktop, WindowInfo,
     MAX_ELEMENTS, MAX_NAME_CHARS, MAX_REPETITIVE_ROWS, MAX_VALUE_CHARS, MAX_WALK_NODES,
 };

@@ -477,3 +477,84 @@ fn press_keys_normalizes_aliases_and_keeps_delete_asking() {
         Verdict::Ask(_)
     ));
 }
+
+#[test]
+fn ovr1d3_exe_is_blocked_and_redacted_by_default() {
+    let c = Config::default();
+    assert!(c.blocked_apps.iter().any(|a| a == "ovr1d3.exe"));
+
+    let self_win = screen("ovr1d3.exe", vec![el(1, "button", "Save Key")]);
+    let self_win_upper = screen("0VR1D3.EXE", vec![el(1, "button", "Approve Action")]);
+    let ovr_upper = screen("OVR1D3.EXE", vec![el(1, "button", "Approve Action")]);
+
+    assert!(policy::is_blocked_window(&self_win, &c));
+    assert!(policy::is_blocked_window(&ovr_upper, &c));
+    assert!(!policy::is_blocked_window(&self_win_upper, &c)); // distinct spelling; PID sets own_window
+
+    assert!(matches!(
+        policy::check(&click(1), &self_win, &c),
+        Verdict::Block(_)
+    ));
+    assert!(matches!(
+        policy::check(&click(1), &ovr_upper, &c),
+        Verdict::Block(_)
+    ));
+
+    let mut b = Fake::new(vec![self_win]);
+    let (_, seen) = go(Mode::Drive, &mut b, click(1), true);
+    assert_eq!(seen[0], "blocked 0");
+    assert!(b.done.is_empty());
+}
+
+#[test]
+fn three_failures_surface_exact_last_reason() {
+    struct AlwaysFail;
+    impl Backend for AlwaysFail {
+        fn observe(&mut self) -> Result<Snapshot, String> {
+            Ok(screen("brave.exe", vec![el(1, "combobox", "To")]))
+        }
+        fn perform(&mut self, _: &Action, _: &Snapshot, _: Mode, _: &AtomicBool) -> Outcome {
+            Outcome::Failed("covered".into())
+        }
+    }
+    struct SetDifferentText(usize);
+    impl Planner for SetDifferentText {
+        fn next_action(&mut self, _: &Turn) -> Result<Action, String> {
+            self.0 += 1;
+            Ok(Action::SetText {
+                element: 1,
+                text: format!("a{}@b.com", self.0),
+            })
+        }
+    }
+    struct RecordingHuman(Vec<String>);
+    impl Human for RecordingHuman {
+        fn approve(&mut self, _: &str, _: &str) -> bool {
+            true
+        }
+        fn ask(&mut self, _: &str) -> Option<String> {
+            None
+        }
+        fn notify(&mut self, line: &str) {
+            self.0.push(line.to_string());
+        }
+    }
+
+    let mut b = AlwaysFail;
+    let mut p = SetDifferentText(0);
+    let mut h = RecordingHuman(vec![]);
+    let res = run(
+        "compose",
+        Mode::Drive,
+        &mut b,
+        &mut p,
+        &mut h,
+        &Config::default(),
+        &AtomicBool::new(false),
+    );
+    assert!(
+        matches!(res, TaskResult::Failed(ref msg) if msg.contains("three failures in a row") && msg.contains("covered")),
+        "expected exact failure reason, got {res:?}"
+    );
+    assert!(h.0.iter().any(|line| line.contains("covered")));
+}

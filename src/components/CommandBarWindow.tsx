@@ -191,7 +191,8 @@ export function CommandBarWindow() {
     <div className="flex h-full w-full items-start justify-center bg-transparent p-1">
       <div
         ref={containerRef}
-        className="w-full overflow-hidden rounded-xl border bg-[var(--bg-canvas)] transition-colors"
+        data-testid="command-bar-shell"
+        className="flex max-h-full w-full flex-col overflow-hidden rounded-xl border bg-[var(--bg-canvas)] transition-colors"
         style={{
           borderColor:
             activeMode === "Drive"
@@ -201,7 +202,7 @@ export function CommandBarWindow() {
       >
         <form
           onSubmit={(e) => void handleSubmit(e)}
-          className="flex h-[54px] items-center gap-3 px-3.5"
+          className="flex h-[54px] shrink-0 items-center gap-3 px-3.5"
         >
           {/* Left 12px status dot */}
           <span
@@ -322,28 +323,31 @@ export function CommandBarWindow() {
           </form>
         )}
 
-        {/* Compact 3-line execution sub-drawer (docs/specs/interface.md §4) */}
+        {/* Compact scrollable execution sub-drawer (docs/specs/interface.md §4) */}
         {drawer.kind === "task" && !ask && (
-          <div className="border-t border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3.5 py-2.5 text-[12px]">
+          <div
+            data-testid="command-bar-drawer"
+            className="matte-scroll max-h-48 min-h-0 overflow-y-auto border-t border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3.5 py-2.5 text-[12px]"
+          >
             {/* Line 1: previous step / outline */}
-            <div className="flex h-5 items-center gap-2 text-[var(--text-secondary)]">
+            <div className="flex min-h-5 items-start gap-2 text-[var(--text-secondary)]">
               <span
                 aria-hidden="true"
-                className="w-3 shrink-0 text-center text-[11px] text-[var(--text-muted)]"
+                className="mt-0.5 w-3 shrink-0 text-center text-[11px] text-[var(--text-muted)]"
               >
                 {drawer.update.previous_step ? "✓" : " "}
               </span>
-              <span className="truncate">
+              <span className="min-w-0 break-words">
                 {drawer.update.previous_step ?? `${drawer.update.mode} outline pending`}
               </span>
             </div>
 
-            {/* Line 2: active step + physical Stop button */}
-            <div className="flex h-6 items-center justify-between gap-2">
-              <div className="flex min-w-0 items-center gap-2">
+            {/* Line 2: active step + physical Stop/Resume buttons */}
+            <div className="mt-0.5 flex min-h-6 items-start justify-between gap-2">
+              <div className="flex min-w-0 items-start gap-2">
                 <span
                   aria-hidden="true"
-                  className="h-2 w-2 shrink-0 rounded-full"
+                  className="mt-1.5 h-2 w-2 shrink-0 rounded-full"
                   style={{
                     backgroundColor:
                       drawer.update.status === "failed"
@@ -353,7 +357,7 @@ export function CommandBarWindow() {
                           : "var(--accent-primary)",
                   }}
                 />
-                <span className="truncate font-medium text-[var(--text-primary)]">
+                <span className="min-w-0 break-words font-medium text-[var(--text-primary)]">
                   {drawer.update.active_step}
                 </span>
               </div>
@@ -388,9 +392,9 @@ export function CommandBarWindow() {
             </div>
 
             {/* Line 3: status / final summary + latency pill */}
-            <div className="flex h-5 items-center justify-between gap-2 text-[11px]">
+            <div className="mt-1 flex min-h-5 items-start justify-between gap-2 text-[11px]">
               <span
-                className="min-w-0 truncate"
+                className="min-w-0 break-words"
                 style={{
                   color:
                     drawer.update.status === "failed"
@@ -408,7 +412,7 @@ export function CommandBarWindow() {
                         ? `Step ${drawer.update.metrics.step} (${drawer.update.metrics.total_ms}ms) · ${drawer.update.metrics.attempt_summary}`
                         : `Step ${drawer.update.metrics.step} total ${drawer.update.metrics.total_ms}ms`
                     }
-                    className="font-mono-code max-w-[300px] truncate rounded border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-1.5 py-0 text-[10px] text-[var(--text-muted)]"
+                    className="font-mono-code max-w-[260px] truncate rounded border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-1.5 py-0 text-[10px] text-[var(--text-muted)]"
                   >
                     {drawer.update.metrics.attempt_summary
                       ? `obs ${drawer.update.metrics.observe_ms}ms · ${drawer.update.metrics.attempt_summary}`
@@ -425,9 +429,9 @@ export function CommandBarWindow() {
 
         {/* Inline error drawer */}
         {drawer.kind === "error" && (
-          <div className="border-t border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3.5 py-2.5">
-            <div className="flex items-center justify-between gap-3">
-              <p className="min-w-0 truncate text-[12px] text-[#fda4af]">
+          <div className="matte-scroll max-h-48 overflow-y-auto border-t border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3.5 py-2.5">
+            <div className="flex items-start justify-between gap-3">
+              <p className="min-w-0 break-words text-[12px] text-[#fda4af]">
                 {drawer.text}
               </p>
               <div className="flex shrink-0 items-center gap-2">

@@ -125,20 +125,20 @@ export function ApprovalCardWindow() {
         role="alertdialog"
         aria-modal="true"
         aria-labelledby="ovr1d3-approval-title"
-        className="w-[412px] overflow-hidden rounded-xl border bg-[var(--bg-surface)] outline-none"
+        className="flex max-h-full w-[412px] flex-col overflow-hidden rounded-xl border bg-[var(--bg-surface)] outline-none"
         style={{ borderColor: "rgba(255, 122, 69, 0.45)" }}
       >
         {/* Top 3px linear 60s countdown bar */}
-        <div className="h-[3px] w-full bg-[var(--bg-canvas)]">
+        <div className="h-[3px] w-full shrink-0 bg-[var(--bg-canvas)]">
           <div
             className="h-full bg-[var(--accent-primary)] transition-[width] duration-100 ease-linear"
             style={{ width: `${pct}%` }}
           />
         </div>
 
-        <div className="p-4">
+        <div className="flex min-h-0 flex-1 flex-col p-4">
           {/* Header: Warning icon + title + HIGH RISK pill + countdown */}
-          <div className="flex items-center justify-between gap-2">
+          <div className="flex shrink-0 items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <span
                 aria-hidden="true"
@@ -181,23 +181,26 @@ export function ApprovalCardWindow() {
             </span>
           </div>
 
-          {/* Details inset */}
-          <div className="mt-3 space-y-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3 text-[12px]">
+          {/* Scrollable details inset so footer buttons are never pushed off-screen */}
+          <div
+            data-testid="approval-details"
+            className="matte-scroll mt-3 max-h-40 min-h-0 flex-1 space-y-2 overflow-y-auto rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3 text-[12px]"
+          >
             <div className="grid grid-cols-[54px_1fr] gap-2">
               <span className="text-[var(--text-muted)]">Action</span>
-              <span className="break-words font-medium text-[var(--text-primary)]">
+              <span className="min-w-0 break-words font-medium text-[var(--text-primary)]">
                 {payload?.action ?? "Loading pending action..."}
               </span>
             </div>
             <div className="grid grid-cols-[54px_1fr] gap-2">
               <span className="text-[var(--text-muted)]">Target</span>
-              <span className="break-words text-[var(--text-secondary)]">
+              <span className="min-w-0 break-words text-[var(--text-secondary)]">
                 {payload?.target ?? "Active window"}
               </span>
             </div>
             <div className="grid grid-cols-[54px_1fr] gap-2">
               <span className="text-[var(--text-muted)]">Reason</span>
-              <span className="break-words text-[var(--text-secondary)]">
+              <span className="min-w-0 break-words text-[var(--text-secondary)]">
                 {payload?.reason ?? "Safety policy requires physical confirmation"}
               </span>
             </div>
@@ -205,13 +208,13 @@ export function ApprovalCardWindow() {
 
           {/* Rejection warning when Rust blocks a synthetic/stale click */}
           {warning && (
-            <p className="mt-2.5 text-[11px] text-[#fda4af]" role="status">
+            <p className="mt-2.5 shrink-0 break-words text-[11px] text-[#fda4af]" role="status">
               {warning}
             </p>
           )}
 
           {/* Footer: physical click only; Enter/Space disabled */}
-          <div className="mt-4 flex items-center justify-end gap-2">
+          <div className="mt-4 flex shrink-0 items-center justify-end gap-2">
             <button
               type="button"
               onClick={() => void handleCancel()}

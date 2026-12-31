@@ -33,7 +33,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_RBUTTON, VK_RCONTROL, VK_RETURN, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetAncestor, GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId, GA_ROOT, WHEEL_DELTA,
+    GetCursorPos, GetWindowThreadProcessId, WHEEL_DELTA,
 };
 
 const MODIFIER_VKS: &[VIRTUAL_KEY] = &[
@@ -252,33 +252,21 @@ fn check_stop_or_pause(cancel: &AtomicBool) -> Result<(), String> {
     Ok(())
 }
 
-fn window_pid(hwnd: HWND) -> u32 {
-    let mut pid: u32 = 0;
-    unsafe {
-        let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
-    }
-    pid
-}
-
 /// Ensure the foreground window matches `target_hwnd` (or a popup/dialog owned by the same PID).
+/// If not already foreground, attempts `force_foreground(target_hwnd)` once (re-anchoring cursor
+/// with the mouse grace window) before failing with `"target window is not in the foreground"`.
 pub fn ensure_foreground_target(target_hwnd: isize) -> Result<(), String> {
     if target_hwnd == 0 {
         return Err("no target window locked".into());
     }
-    let fg = unsafe { GetForegroundWindow() };
-    if fg.is_invalid() {
-        return Err("target window is not in the foreground".into());
-    }
-    let root = unsafe { GetAncestor(fg, GA_ROOT) };
-    let actual = if !root.is_invalid() { root } else { fg };
-    if actual.0 as isize == target_hwnd {
+    if crate::uia_worker::is_foreground_matching_hwnd(target_hwnd) {
         return Ok(());
     }
-    let target = HWND(target_hwnd as *mut c_void);
-    let target_pid = window_pid(target);
-    let actual_pid = window_pid(actual);
-    if target_pid != 0 && actual_pid == target_pid {
-        return Ok(());
+    if crate::uia_worker::force_foreground(target_hwnd).is_ok() {
+        global_safety().mark_launch_mouse_grace();
+        if crate::uia_worker::is_foreground_matching_hwnd(target_hwnd) {
+            return Ok(());
+        }
     }
     Err("target window is not in the foreground".into())
 }
@@ -545,6 +533,22 @@ pub fn type_text_chunked(
         sleep_check_stop(12, cancel)?;
     }
     Ok(())
+}
+
+/// Cleanly replace the focused browser control's contents after clicking it:
+/// wait 60 ms focus settle -> `Ctrl+A` (50 ms settle) -> `BackSpace` (40 ms settle) ->
+/// paced VK/Unicode typing.
+pub fn replace_text_in_browser_via_drive(
+    target_hwnd: isize,
+    text: &str,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
+    sleep_check_stop(60, cancel)?;
+    press_key_chord(target_hwnd, "ctrl+a", cancel)?;
+    sleep_check_stop(50, cancel)?;
+    press_key_chord(target_hwnd, "backspace", cancel)?;
+    sleep_check_stop(40, cancel)?;
+    type_text_chunked(target_hwnd, text, cancel)
 }
 
 /// Cleanly replace the focused control's contents via `Ctrl+A`, settle, `BackSpace`, settle,

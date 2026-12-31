@@ -398,15 +398,16 @@ fn groq_lists_and_filters_usable_models() {
     assert_eq!(
         ids,
         vec![
+            "openai/gpt-oss-120b",
             "llama-3.3-70b-versatile",
             "meta-llama/llama-4-scout-17b-16e-instruct",
-            "openai/gpt-oss-120b",
             "qwen/qwen3-32b",
         ]
     );
     assert!(!ids.contains(&"allam-2-7b"));
     assert!(!models[0].supports_vision);
-    assert!(models[1].supports_vision);
+    assert!(!models[1].supports_vision);
+    assert!(models[2].supports_vision);
 
     let reqs = srv.take_requests();
     assert_eq!(
@@ -2190,8 +2191,8 @@ fn nvidia_nim_model_filtering_vision_flagging_and_404_403_model_unavailable() {
         ids,
         vec![
             "meta/llama-3.3-70b-instruct",
-            "nvidia/nemotron-multimodal-1",
             "meta/llama-3.2-11b-vision-instruct",
+            "nvidia/nemotron-multimodal-1",
             "qwen/qwen2.5-vl-7b-instruct",
         ]
     );
@@ -2356,7 +2357,9 @@ fn groq_allam_exclusion_tool_unsupported_disable_and_malformed_tool_failover() {
                 context_window: None,
             },
         ]);
-    let mut planner = MultiProviderPlanner::new(conn.clone(), target, None).unwrap();
+    let mut planner = MultiProviderPlanner::new(conn.clone(), target, None)
+        .unwrap()
+        .with_prefer_fastest_text(false);
     let screen = sample_screen();
     let turn = Turn {
         goal: "finish task",
@@ -2638,7 +2641,9 @@ fn tool_choice_required_400_fails_over_and_demotes_reliability() {
     ]);
     let groq = ProviderTarget::new(Provider::Groq, "openai/gpt-oss-20b", ApiKey::new("gsk-1"));
     let nim = ProviderTarget::new(Provider::NvidiaNim, "nvidia/nemotron", ApiKey::new("nv-1"));
-    let mut planner = MultiProviderPlanner::new(conn.clone(), groq, Some(nim)).expect("planner");
+    let mut planner = MultiProviderPlanner::new(conn.clone(), groq, Some(nim))
+        .expect("planner")
+        .with_prefer_fastest_text(false);
 
     let screen = sample_screen();
     let turn = Turn {
@@ -2894,5 +2899,68 @@ fn model_suggester_skips_daily_exhausted_helium_and_routes_dense_and_vision() {
     assert!(
         gem_dense > groq_dense && nim_dense > groq_dense,
         "expected dense turn to prefer Gemini/NIM over 8K-TPM Groq: gem={gem_dense:.3} nim={nim_dense:.3} groq={groq_dense:.3}"
+    );
+}
+
+#[test]
+fn text_turns_rank_fast_models_ahead_of_heavy_vl_and_gpt_oss_20b() {
+    let conn = Connector::with_base_urls(&HashMap::new()).unwrap();
+    let tracker = conn.quota_tracker();
+
+    // Plain text turn: groq/openai/gpt-oss-120b and gemini-3.1-flash-lite must beat
+    // heavy VL models and groq/openai/gpt-oss-20b.
+    let gpt120 = tracker.score_candidate(Provider::Groq, "openai/gpt-oss-120b", 800, false, true);
+    let gpt20 = tracker.score_candidate(Provider::Groq, "openai/gpt-oss-20b", 800, false, true);
+    let gem_lite =
+        tracker.score_candidate(Provider::Gemini, "gemini-3.1-flash-lite", 800, false, true);
+    let nim_vl = tracker.score_candidate(
+        Provider::NvidiaNim,
+        "nvidia/nemotron-3.5-super-vl-120b-a12b",
+        800,
+        false,
+        true,
+    );
+    assert!(
+        gpt120 > nim_vl && gem_lite > nim_vl,
+        "expected fast text models ahead of heavy VL on text turn: gpt120={gpt120:.3} gem_lite={gem_lite:.3} nim_vl={nim_vl:.3}"
+    );
+    assert!(
+        gpt120 > gpt20 && gem_lite > gpt20,
+        "expected gpt-oss-120b and flash-lite ahead of gpt-oss-20b: gpt120={gpt120:.3} gem_lite={gem_lite:.3} gpt20={gpt20:.3}"
+    );
+
+    // Dense text turn: gemini-3.1-flash-lite still beats heavy VL and gpt-oss-20b.
+    let gem_lite_dense = tracker.score_candidate(
+        Provider::Gemini,
+        "gemini-3.1-flash-lite",
+        2_000,
+        false,
+        true,
+    );
+    let nim_vl_dense = tracker.score_candidate(
+        Provider::NvidiaNim,
+        "nvidia/nemotron-3.5-super-vl-120b-a12b",
+        2_000,
+        false,
+        true,
+    );
+    assert!(
+        gem_lite_dense > nim_vl_dense,
+        "expected flash-lite ahead of heavy VL on dense text turn: gem_lite={gem_lite_dense:.3} nim_vl={nim_vl_dense:.3}"
+    );
+
+    // Vision turn: nvidia/nemotron-3.5-super-vl-120b-a12b IS prioritized ahead of plain text models.
+    let nim_vl_vis = tracker.score_candidate(
+        Provider::NvidiaNim,
+        "nvidia/nemotron-3.5-super-vl-120b-a12b",
+        1_800,
+        true,
+        false,
+    );
+    let groq_vis =
+        tracker.score_candidate(Provider::Groq, "openai/gpt-oss-120b", 1_800, true, false);
+    assert!(
+        nim_vl_vis > groq_vis,
+        "expected heavy VL prioritized on vision turn: nim_vl={nim_vl_vis:.3} groq={groq_vis:.3}"
     );
 }

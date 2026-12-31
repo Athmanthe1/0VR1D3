@@ -24,20 +24,34 @@ mod bench {
     use std::collections::HashMap;
     use std::env;
     use std::io::{self, BufRead, Write};
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+    use std::sync::Arc;
     use std::time::{Duration, Instant};
     use windows_backend::{
-        default_store, enable_per_monitor_dpi_aware, flush_stdin_buffer, global_safety,
-        list_desktop_windows, start_input_hooks, wait_until_start_keys_released, WindowsBackend,
+        default_store, enable_per_monitor_dpi_aware, flush_stdin_buffer, force_foreground,
+        global_safety, is_own_window_process, list_desktop_windows, start_input_hooks,
+        wait_release_for_handoff, wait_until_start_keys_released, WindowsBackend,
     };
 
     /// Diagnostic wrapper flushing stdout/stderr immediately around every `observe()` and `perform()`
-    /// call so no step can ever appear silently frozen in logs.
-    struct TracingBackend(WindowsBackend);
+    /// call so no step can ever appear silently frozen in logs, while keeping `active_target_hwnd`
+    /// synchronized for post-approval / post-resume handoff.
+    struct TracingBackend {
+        inner: WindowsBackend,
+        active_target_hwnd: Arc<AtomicIsize>,
+    }
+    impl TracingBackend {
+        fn sync_target(&self) {
+            if let Some(hwnd) = self.inner.target_hwnd() {
+                self.active_target_hwnd.store(hwnd, Ordering::SeqCst);
+            }
+        }
+    }
     impl Backend for TracingBackend {
         fn observe(&mut self) -> Result<Snapshot, String> {
             let start = Instant::now();
-            let res = self.0.observe();
+            let res = self.inner.observe();
+            self.sync_target();
             let ms = start.elapsed().as_millis();
             match &res {
                 Ok(s) => eprintln!(
@@ -62,7 +76,8 @@ mod bench {
             println!("    [perform:start] {desc}");
             let _ = io::stdout().flush();
             let start = Instant::now();
-            let out = self.0.perform(a, s, mode, cancel);
+            let out = self.inner.perform(a, s, mode, cancel);
+            self.sync_target();
             let ms = start.elapsed().as_millis();
             let tag = match &out {
                 Outcome::Done(note) => format!("Done({note})"),
@@ -130,8 +145,8 @@ mod bench {
             id: 2,
             name: "Notepad short note",
             mode: Mode::Drive,
-            goal: "Open Notepad using open_app and type \"Hello from 0VR1D3 M7\" into the editor, then finish without saving or deleting.",
-            hint: "Hands off mouse/keyboard. Do not save.",
+            goal: "Open Notepad using open_app, type \"Hello from 0VR1D3 M7\" into the editor, leave Notepad open without saving or closing it, and call finish immediately once the text appears.",
+            hint: "Hands off mouse/keyboard. Do not save or close.",
             pre_target: None,
         },
         BenchTask {
@@ -201,6 +216,8 @@ mod bench {
     ];
 
     struct BenchHuman {
+        mode: Mode,
+        active_target_hwnd: Arc<AtomicIsize>,
         steps: usize,
         observe_ms_sum: u64,
         llm_ms_sum: u64,
@@ -208,43 +225,70 @@ mod bench {
     }
 
     impl BenchHuman {
-        fn new() -> Self {
+        fn new(mode: Mode, active_target_hwnd: Arc<AtomicIsize>) -> Self {
             Self {
+                mode,
+                active_target_hwnd,
                 steps: 0,
                 observe_ms_sum: 0,
                 llm_ms_sum: 0,
                 last_attempt: None,
             }
         }
+
+        fn handoff_to_target(&self, rearm_drive: bool) {
+            // Post-approval / post-resume handoff:
+            // wait for key/button release -> force_foreground(target) -> re-anchor + 400ms grace -> re-arm drive.
+            wait_release_for_handoff();
+            let target = self.active_target_hwnd.load(Ordering::SeqCst);
+            if target != 0 && matches!(self.mode, Mode::Drive | Mode::Guide) {
+                if let Err(err) = force_foreground(target) {
+                    eprintln!("    [handoff] force_foreground warning: {err}");
+                }
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            global_safety().resume_for_handoff(rearm_drive);
+        }
     }
 
     impl Human for BenchHuman {
         fn approve(&mut self, what: &str, why: &str) -> bool {
+            let was_drive_active = global_safety().is_drive_active();
+            global_safety().set_drive_active(false);
             flush_stdin_buffer();
             println!("  [APPROVAL REQUIRED] {what}");
             println!("  Reason: {why}");
             print!("  Approve physically? Type 'y' + Enter (anything else declines): ");
             let _ = io::stdout().flush();
             let mut line = String::new();
-            if io::stdin().lock().read_line(&mut line).is_err() {
-                return false;
+            let accepted = io::stdin().lock().read_line(&mut line).is_ok()
+                && line.trim().eq_ignore_ascii_case("y");
+            if accepted && !global_safety().is_cancelled() {
+                self.handoff_to_target(was_drive_active);
             }
-            line.trim().eq_ignore_ascii_case("y")
+            accepted
         }
 
         fn ask(&mut self, question: &str) -> Option<String> {
+            let was_drive_active = global_safety().is_drive_active();
+            global_safety().set_drive_active(false);
             flush_stdin_buffer();
             println!("  [QUESTION] {question}");
             print!("  Reply (blank cancels): ");
             let _ = io::stdout().flush();
             let mut line = String::new();
-            io::stdin().lock().read_line(&mut line).ok()?;
-            let trimmed = line.trim().to_string();
-            if trimmed.is_empty() {
-                None
-            } else {
-                Some(trimmed)
+            let reply = io::stdin().lock().read_line(&mut line).ok().and_then(|_| {
+                let trimmed = line.trim().to_string();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed)
+                }
+            });
+            if reply.is_some() && !global_safety().is_cancelled() {
+                self.handoff_to_target(was_drive_active);
             }
+            reply
         }
 
         fn notify(&mut self, line: &str) {
@@ -257,6 +301,7 @@ mod bench {
                 return;
             }
             let reason = global_safety().pause_reason_string();
+            global_safety().set_drive_active(false);
             flush_stdin_buffer();
             println!(
                 "  [PAUSED] Physical input detected ({reason}). Press Enter to resume (or Esc x2 to stop)..."
@@ -265,7 +310,7 @@ mod bench {
             let mut buf = String::new();
             let _ = io::stdin().lock().read_line(&mut buf);
             if !global_safety().is_cancelled() {
-                global_safety().resume();
+                self.handoff_to_target(self.mode == Mode::Drive);
             }
         }
 
@@ -361,22 +406,42 @@ mod bench {
 
     fn find_pre_target_hwnd(needle: &str) -> Option<isize> {
         let q = needle.to_ascii_lowercase();
+        let own_pid = std::process::id();
         let windows = list_desktop_windows().ok()?;
         windows
             .into_iter()
             .find(|w| {
                 !w.own_window
+                    && !is_own_window_process(&w.app, w.pid, own_pid)
                     && (w.app.to_ascii_lowercase().contains(&q)
                         || w.title.to_ascii_lowercase().contains(&q))
             })
             .map(|w| w.hwnd)
     }
 
+    fn ensure_app_open_hwnd(needle: &str, launch_name: &str) -> Option<isize> {
+        if let Some(hwnd) = find_pre_target_hwnd(needle) {
+            let _ = force_foreground(hwnd);
+            return Some(hwnd);
+        }
+        let _ = windows_backend::shell_apps::open_app_by_name(launch_name);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(200));
+            if let Some(hwnd) = find_pre_target_hwnd(needle) {
+                let _ = force_foreground(hwnd);
+                return Some(hwnd);
+            }
+        }
+        None
+    }
+
     fn ensure_dry_run_target_hwnd(cfg: &PolicyConfig) -> Option<isize> {
+        let own_pid = std::process::id();
         // Dismiss any lingering popup/menu (e.g., "Pop-upHost" from Task 3 Guide click)
         // before targeting the normal Notepad editor window.
         if let Some(notepad_hwnd) = find_pre_target_hwnd("notepad") {
-            let _ = windows_backend::focus_window_hwnd(notepad_hwnd);
+            let _ = force_foreground(notepad_hwnd);
             let fg_class = windows_backend::uia_worker::window_class_for_hwnd(
                 windows_backend::capture_foreground_external_hwnd().unwrap_or(0),
             );
@@ -393,30 +458,22 @@ mod bench {
                     windows_backend::input_drive::press_key_chord(notepad_hwnd, "escape", &cancel);
                 std::thread::sleep(Duration::from_millis(150));
             }
-            let _ = windows_backend::focus_window_hwnd(notepad_hwnd);
+            let _ = force_foreground(notepad_hwnd);
             return Some(notepad_hwnd);
         }
         if let Ok(windows) = list_desktop_windows() {
             if let Some(win) = windows.into_iter().find(|w| {
                 !w.own_window
+                    && !is_own_window_process(&w.app, w.pid, own_pid)
                     && !w.elevated
                     && !w.title.contains("Pop-up")
                     && !windows_backend::model::is_window_blocked(w, cfg)
             }) {
-                let _ = windows_backend::focus_window_hwnd(win.hwnd);
+                let _ = force_foreground(win.hwnd);
                 return Some(win.hwnd);
             }
         }
-        let _ = windows_backend::shell_apps::open_app_by_name("notepad");
-        let deadline = Instant::now() + Duration::from_secs(4);
-        while Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(200));
-            if let Some(hwnd) = find_pre_target_hwnd("notepad") {
-                let _ = windows_backend::focus_window_hwnd(hwnd);
-                return Some(hwnd);
-            }
-        }
-        None
+        ensure_app_open_hwnd("notepad", "notepad")
     }
 
     pub fn run() {
@@ -579,10 +636,23 @@ mod bench {
                 };
 
             let mut inner_backend = WindowsBackend::new();
-            if let Some(pre) = task.pre_target {
+            if task.id == 3 {
+                // Task 3 (Guide): guarantee Notepad is open and pre-locked so it never observes
+                // the blocked terminal window even when run standalone.
+                if let Some(hwnd) = ensure_app_open_hwnd("notepad", "notepad") {
+                    println!("  Pre-target locked: notepad (HWND={hwnd:#x})");
+                    inner_backend.set_target_hwnd(hwnd);
+                }
+            } else if let Some(pre) = task.pre_target {
                 if let Some(hwnd) = find_pre_target_hwnd(pre) {
                     println!("  Pre-target locked: {pre} (HWND={hwnd:#x})");
+                    let _ = force_foreground(hwnd);
                     inner_backend.set_target_hwnd(hwnd);
+                } else if pre == "mspaint" {
+                    if let Some(hwnd) = ensure_app_open_hwnd("mspaint", "paint") {
+                        println!("  Pre-target launched & locked: mspaint (HWND={hwnd:#x})");
+                        inner_backend.set_target_hwnd(hwnd);
+                    }
                 }
             } else if task.id == 4 {
                 if let Some(hwnd) = ensure_dry_run_target_hwnd(&cfg) {
@@ -590,9 +660,14 @@ mod bench {
                     inner_backend.set_target_hwnd(hwnd);
                 }
             }
-            let mut backend = TracingBackend(inner_backend);
+            let active_target_hwnd =
+                Arc::new(AtomicIsize::new(inner_backend.target_hwnd().unwrap_or(0)));
+            let mut backend = TracingBackend {
+                inner: inner_backend,
+                active_target_hwnd: Arc::clone(&active_target_hwnd),
+            };
 
-            let mut human = BenchHuman::new();
+            let mut human = BenchHuman::new(task.mode, active_target_hwnd);
             let start = Instant::now();
             let _ = io::stdout().flush();
             let outcome = engine::run(
@@ -605,7 +680,7 @@ mod bench {
                 global_safety().cancel_flag(),
             );
             let total_ms = start.elapsed().as_millis() as u64;
-            backend.0.hide_overlay();
+            backend.inner.hide_overlay();
             global_safety().finish_task();
 
             let (passed, detail) = match outcome {

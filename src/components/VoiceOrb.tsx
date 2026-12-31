@@ -127,7 +127,7 @@ export function VoiceOrb({ mode = "DryRun", taskUpdate = null }: VoiceOrbProps) 
 
   return (
     <div
-      className="group relative flex h-full w-full flex-col items-center justify-center gap-1.5 px-2 select-none"
+      className="group relative flex h-full w-full flex-col items-center justify-center gap-1.5 overflow-hidden px-2 select-none"
       data-state={state}
     >
       {/* Subtle hover-only settings trigger */}

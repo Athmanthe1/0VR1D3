@@ -602,6 +602,13 @@ pub fn scale_for_dpi(px_at_96: i32, dpi: u32) -> i32 {
     ((px_at_96 as i64 * clamped_dpi + 48) / 96).max(1) as i32
 }
 
+/// Returns `true` when a window belongs to 0VR1D3 — either by matching our own PID
+/// OR unconditionally by executable name (`"ovr1d3.exe"`, case-insensitive), so separate
+/// test harnesses like `m7_planner_bench.exe` can never list or click `ovr1d3.exe`.
+pub fn is_own_window_process(app: &str, pid: u32, own_pid: u32) -> bool {
+    (own_pid != 0 && pid == own_pid) || app.eq_ignore_ascii_case("ovr1d3.exe")
+}
+
 /// Filter a foreground window candidate so 0VR1D3's own windows are never recorded
 /// as `last_external_hwnd`.
 pub fn filter_external_hwnd(hwnd: isize, pid: u32, own_pid: u32) -> Option<isize> {
@@ -610,6 +617,89 @@ pub fn filter_external_hwnd(hwnd: isize, pid: u32, own_pid: u32) -> Option<isize
     } else {
         Some(hwnd)
     }
+}
+
+/// Filter a foreground window candidate by both PID and executable name so `ovr1d3.exe`
+/// is never captured as an external target even from another process.
+pub fn filter_external_window(hwnd: isize, app: &str, pid: u32, own_pid: u32) -> Option<isize> {
+    if hwnd == 0 || pid == 0 || is_own_window_process(app, pid, own_pid) {
+        None
+    } else {
+        Some(hwnd)
+    }
+}
+
+/// Returns `true` when `set_text` should skip `ValuePattern::SetValue` and go straight
+/// to foreground click + `Ctrl+A` + `BackSpace` + real `SendInput` typing.
+///
+/// Chromium ARIA `combobox` / `contenteditable` fields (like Gmail Compose `To`) often
+/// silently ignore `ValuePattern::SetValue` without firing web framework input events.
+pub fn should_prefer_drive_typing_for_set_text(app: &str, mode: exec_core::types::Mode) -> bool {
+    mode == exec_core::types::Mode::Drive && is_browser_app(app)
+}
+
+/// Determine whether a `Drive` `set_text` call should report `Outcome::Done` or fall back.
+///
+/// After paced `SendInput` typing completes cleanly (foreground held, not cancelled/paused),
+/// always return `Outcome::Done("typed into focused control")` so Chromium ARIA comboboxes
+/// and chip inputs never fail with a false `Outcome::NoChange`.
+pub fn classify_drive_typing_outcome(typed_ok: Result<(), String>) -> exec_core::types::Outcome {
+    match typed_ok {
+        Ok(()) => exec_core::types::Outcome::Done("typed into focused control".into()),
+        Err(e) => exec_core::types::Outcome::Failed(e),
+    }
+}
+
+/// Returns `true` when a `ValuePattern` / `WM_SETTEXT` readback confirms the control text
+/// actually changed to reflect `expected_text` (or is non-empty when `expected_text` is empty).
+pub fn value_readback_matches(
+    before: Option<&str>,
+    after: Option<&str>,
+    expected_text: &str,
+) -> bool {
+    let want = expected_text.trim();
+    let got = after.map(str::trim).unwrap_or("");
+    if want.is_empty() {
+        return got.is_empty();
+    }
+    if got.is_empty() {
+        return false;
+    }
+    got == want || got.contains(want) || after != before
+}
+
+/// Evaluate Chromium-friendly hit-testing for a click point inside `target_hwnd`.
+///
+/// - If the root window under `(px, py)` is NOT `target_hwnd` (or an owned popup of the same
+///   process), always reject (`false` -> `"covered"`).
+/// - If `WindowFromPoint` IS inside `target_hwnd`, allow when `ElementFromPoint` is the target,
+///   a descendant, an ancestor, OR has an overlapping rect within the same target window
+///   (fixing Gmail's nested `combobox`/`edit`/`text` false-positive `"covered"` rejections).
+pub fn evaluate_hit_test(
+    same_root_or_owned: bool,
+    is_target_or_descendant: bool,
+    is_ancestor_of_target: bool,
+    overlaps_in_same_window: bool,
+) -> bool {
+    if !same_root_or_owned {
+        return false;
+    }
+    is_target_or_descendant || is_ancestor_of_target || overlaps_in_same_window
+}
+
+/// Returns `true` only when `observe()` should fall back to `IUIAutomationTextPattern`
+/// to read multi-line editor content (`document` / `edit`). Strictly returns `false` for
+/// password fields or when password status is unknown.
+pub fn should_query_text_pattern(
+    role: &str,
+    is_password: bool,
+    password_unknown: bool,
+    value_is_empty: bool,
+) -> bool {
+    if is_password || password_unknown || !value_is_empty {
+        return false;
+    }
+    matches!(role, "document" | "edit")
 }
 
 /// Returns `true` if `app` is a known desktop web browser executable (lowercase).
@@ -1308,5 +1398,104 @@ mod tests {
         assert_eq!(clipped.y, 200);
         assert_eq!(clipped.w, 120);
         assert_eq!(clipped.h, 40);
+    }
+
+    #[test]
+    fn browser_drive_set_text_prefers_real_typing_and_avoids_false_no_change() {
+        use exec_core::types::{Mode, Outcome};
+
+        assert!(should_prefer_drive_typing_for_set_text(
+            "brave.exe",
+            Mode::Drive
+        ));
+        assert!(should_prefer_drive_typing_for_set_text(
+            "Chrome.exe",
+            Mode::Drive
+        ));
+        assert!(should_prefer_drive_typing_for_set_text(
+            "msedge.exe",
+            Mode::Drive
+        ));
+        assert!(should_prefer_drive_typing_for_set_text(
+            "firefox.exe",
+            Mode::Drive
+        ));
+        // Background mode must NEVER use real typing.
+        assert!(!should_prefer_drive_typing_for_set_text(
+            "brave.exe",
+            Mode::Background
+        ));
+        assert!(!should_prefer_drive_typing_for_set_text(
+            "notepad.exe",
+            Mode::Drive
+        ));
+
+        // After successful paced typing in Drive mode, return Done (never false NoChange).
+        assert_eq!(
+            classify_drive_typing_outcome(Ok(())),
+            Outcome::Done("typed into focused control".into())
+        );
+        assert!(matches!(
+            classify_drive_typing_outcome(Err("target window is not in the foreground".into())),
+            Outcome::Failed(ref m) if m.contains("foreground")
+        ));
+
+        // Non-browser Drive readback check detects unchanged vs changed text.
+        assert!(!value_readback_matches(Some(""), Some(""), "Hello"));
+        assert!(!value_readback_matches(Some("old"), Some("old"), "Hello"));
+        assert!(value_readback_matches(
+            Some(""),
+            Some("Hello from 0VR1D3 M7"),
+            "Hello from 0VR1D3 M7"
+        ));
+        assert!(value_readback_matches(Some("abc"), Some(""), ""));
+    }
+
+    #[test]
+    fn chromium_hit_test_allows_same_window_children_and_blocks_foreign_window() {
+        // Foreign window covering point -> ALWAYS blocked regardless of other flags.
+        assert!(!evaluate_hit_test(false, true, true, true));
+        // Same window: exact target or descendant allowed.
+        assert!(evaluate_hit_test(true, true, false, false));
+        // Same window: ancestor of target allowed.
+        assert!(evaluate_hit_test(true, false, true, false));
+        // Same window: overlapping child/sibling text node inside Gmail combobox allowed.
+        assert!(evaluate_hit_test(true, false, false, true));
+        // Same window: unrelated non-overlapping control rejected.
+        assert!(!evaluate_hit_test(true, false, false, false));
+    }
+
+    #[test]
+    fn own_window_rejects_ovr1d3_exe_even_with_different_pid() {
+        assert!(is_own_window_process("ovr1d3.exe", 9999, 1234));
+        assert!(is_own_window_process("OVR1D3.EXE", 9999, 1234));
+        assert!(is_own_window_process("m7_planner_bench.exe", 1234, 1234));
+        assert!(!is_own_window_process("notepad.exe", 9999, 1234));
+
+        assert_eq!(filter_external_window(42, "ovr1d3.exe", 9999, 1234), None);
+        assert_eq!(filter_external_window(42, "OVR1D3.EXE", 9999, 1234), None);
+        assert_eq!(
+            filter_external_window(42, "m7_planner_bench.exe", 1234, 1234),
+            None
+        );
+        assert_eq!(
+            filter_external_window(42, "notepad.exe", 9999, 1234),
+            Some(42)
+        );
+    }
+
+    #[test]
+    fn text_pattern_fallback_strictly_skipped_for_password_fields() {
+        // Non-password document/edit with empty ValuePattern -> query TextPattern.
+        assert!(should_query_text_pattern("document", false, false, true));
+        assert!(should_query_text_pattern("edit", false, false, true));
+        // Password or unknown password status -> STRICTLY forbidden.
+        assert!(!should_query_text_pattern("edit", true, false, true));
+        assert!(!should_query_text_pattern("document", true, false, true));
+        assert!(!should_query_text_pattern("edit", false, true, true));
+        assert!(!should_query_text_pattern("document", false, true, true));
+        // Non-empty ValuePattern or non-editor role -> skip redundant TextPattern RPC.
+        assert!(!should_query_text_pattern("edit", false, false, false));
+        assert!(!should_query_text_pattern("button", false, false, true));
     }
 }

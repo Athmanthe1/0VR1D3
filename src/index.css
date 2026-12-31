@@ -32,16 +32,50 @@ body,
   padding: 0;
   width: 100%;
   height: 100%;
-  overflow: hidden;
   background: transparent;
   color: var(--text-primary);
   font-family: var(--font-ui);
   -webkit-font-smoothing: antialiased;
 }
 
+/* Strictly lock overflow only on the frameless floating Orb window. */
+html[data-window="orb"],
+body[data-window="orb"],
+html[data-window="orb"] #root {
+  overflow: hidden;
+}
+
+html[data-window="settings"],
+body[data-window="settings"],
 body.settings-surface {
   overflow: auto;
   background: var(--bg-canvas);
+}
+
+/* Clean matte dark scrollbar for SettingsWindow and scrollable HUD insets. */
+.matte-scroll {
+  scrollbar-gutter: stable;
+  scrollbar-width: thin;
+  scrollbar-color: #27272a #0f0f11;
+}
+
+.matte-scroll::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+.matte-scroll::-webkit-scrollbar-track {
+  background: #0f0f11;
+}
+
+.matte-scroll::-webkit-scrollbar-thumb {
+  background: #27272a;
+  border-radius: 9999px;
+  border: 2px solid #0f0f11;
+}
+
+.matte-scroll::-webkit-scrollbar-thumb:hover {
+  background: #3f3f46;
 }
 
 .font-mono-code {
