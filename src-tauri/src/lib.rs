@@ -9,11 +9,14 @@ mod ask_channel;
 mod history;
 
 use ask_channel::{AskManager, AskPayload, ASK_TIMEOUT_SECS};
-use exec_core::engine::{self, Human, StepMetrics, TaskResult};
+use exec_core::engine::{self, Backend, Human, StepMetrics, TaskResult};
 use exec_core::policy::Config as PolicyConfig;
-use exec_core::types::Mode;
+use exec_core::types::{Action, Mode, Outcome, Snapshot};
 use history::{now_epoch_ms, HistoryEntry, HistoryStore};
-use planner::{ApiKey, Connector, ModelInfo, MultiProviderPlanner, Provider, ProviderTarget};
+use planner::{
+    suggest_best_models as run_suggest_best_models, ApiKey, Connector, ModelInfo, ModelSuggestion,
+    MultiProviderPlanner, Provider, ProviderTarget,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
@@ -54,6 +57,7 @@ pub struct AppConfigSnapshot {
     pub planner_models: HashMap<Provider, String>,
     pub vision_models: HashMap<Provider, String>,
     pub prefer_fastest_text: bool,
+    pub smart_auto: bool,
     pub key_status: HashMap<Provider, bool>,
     pub secret_backend: String,
 }
@@ -65,6 +69,7 @@ struct SessionPrefs {
     vision_models: HashMap<Provider, String>,
     live_models: HashMap<Provider, Vec<ModelInfo>>,
     prefer_fastest_text: bool,
+    smart_auto: bool,
 }
 
 impl Default for SessionPrefs {
@@ -76,6 +81,7 @@ impl Default for SessionPrefs {
             vision_models: HashMap::new(),
             live_models: HashMap::new(),
             prefer_fastest_text: true,
+            smart_auto: true,
         }
     }
 }
@@ -180,6 +186,7 @@ impl AppState {
             planner_models: prefs.planner_models.clone(),
             vision_models: prefs.vision_models.clone(),
             prefer_fastest_text: prefs.prefer_fastest_text,
+            smart_auto: prefs.smart_auto,
             key_status,
             secret_backend: self.secrets.backend_label().to_string(),
         })
@@ -283,6 +290,81 @@ fn set_prefer_fastest_text(
             .lock()
             .map_err(|_| "application state lock poisoned".to_string())?;
         prefs.prefer_fastest_text = prefer;
+    }
+    emit_state(&app, &state);
+    Ok(())
+}
+
+#[tauri::command]
+fn set_smart_auto(app: AppHandle, state: State<'_, AppState>, enabled: bool) -> Result<(), String> {
+    {
+        let mut prefs = state
+            .prefs
+            .lock()
+            .map_err(|_| "application state lock poisoned".to_string())?;
+        prefs.smart_auto = enabled;
+    }
+    emit_state(&app, &state);
+    Ok(())
+}
+
+#[tauri::command]
+async fn suggest_best_models(state: State<'_, AppState>) -> Result<ModelSuggestion, String> {
+    let mut configured = Vec::new();
+    for &provider in Provider::ALL {
+        if let Ok(Some(secret)) = state.secrets.get(provider.as_str()) {
+            let key = ApiKey::new(secret.as_str());
+            if !key.is_empty() {
+                configured.push((provider, key));
+            }
+        }
+    }
+    if configured.is_empty() {
+        return Err("Save at least one API key (Gemini, Groq, or NVIDIA NIM) first.".into());
+    }
+    let prefer_fast = state
+        .prefs
+        .lock()
+        .map(|p| p.prefer_fastest_text)
+        .unwrap_or(true);
+    let suggestion = run_suggest_best_models(&state.connector, &configured, prefer_fast).await;
+    if let Ok(mut prefs) = state.prefs.lock() {
+        for (p, catalog) in &suggestion.healthy_catalog {
+            prefs.live_models.insert(*p, catalog.clone());
+        }
+    }
+    Ok(suggestion)
+}
+
+#[tauri::command]
+fn apply_model_suggestion(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    suggestion: ModelSuggestion,
+) -> Result<(), String> {
+    {
+        let mut prefs = state
+            .prefs
+            .lock()
+            .map_err(|_| "application state lock poisoned".to_string())?;
+        for (p, catalog) in &suggestion.healthy_catalog {
+            prefs.live_models.insert(*p, catalog.clone());
+        }
+        if let Some(ref primary) = suggestion.primary {
+            prefs.active_provider = primary.provider;
+            prefs
+                .planner_models
+                .insert(primary.provider, primary.model.clone());
+        }
+        for b in &suggestion.backup_chain {
+            prefs
+                .planner_models
+                .entry(b.provider)
+                .or_insert_with(|| b.model.clone());
+        }
+        if let Some(ref vis) = suggestion.vision_model {
+            prefs.vision_models.insert(vis.provider, vis.model.clone());
+        }
     }
     emit_state(&app, &state);
     Ok(())
@@ -560,6 +642,45 @@ fn show_command_bar_for_ask(app: &AppHandle) {
     });
 }
 
+/// Thin wrapper keeping `active_target_hwnd` synchronized with `WindowsBackend` so
+/// post-approval / post-ask / post-resume handoff always restores foreground to the
+/// CURRENT locked target window (even after `open_app` / `focus_window`).
+struct TrackingBackend {
+    inner: WindowsBackend,
+    active_target_hwnd: Arc<AtomicIsize>,
+}
+
+impl TrackingBackend {
+    fn sync(&self) {
+        if let Some(hwnd) = self.inner.target_hwnd() {
+            self.active_target_hwnd.store(hwnd, Ordering::SeqCst);
+        }
+    }
+}
+
+impl Backend for TrackingBackend {
+    fn observe(&mut self) -> Result<Snapshot, String> {
+        let res = self.inner.observe();
+        self.sync();
+        res
+    }
+
+    fn perform(&mut self, a: &Action, s: &Snapshot, mode: Mode, cancel: &AtomicBool) -> Outcome {
+        let res = self.inner.perform(a, s, mode, cancel);
+        self.sync();
+        res
+    }
+}
+
+fn restore_target_focus_after_ui(target_hwnd: isize) {
+    if target_hwnd != 0 {
+        if let Err(err) = windows_backend::focus_window_hwnd(target_hwnd) {
+            eprintln!("[0VR1D3] handoff focus restore warning: {err}");
+        }
+        thread::sleep(Duration::from_millis(40));
+    }
+}
+
 struct TauriHuman {
     app: AppHandle,
     mode: Mode,
@@ -568,6 +689,7 @@ struct TauriHuman {
     last_metrics: Option<StepMetrics>,
     steps: usize,
     last_attempt_summary: Option<String>,
+    active_target_hwnd: Arc<AtomicIsize>,
     asks: Arc<AskManager>,
     pending_approval: Arc<Mutex<Option<PendingApproval>>>,
     next_approval_token: Arc<AtomicU64>,
@@ -577,6 +699,7 @@ impl TauriHuman {
     fn new(
         app: AppHandle,
         mode: Mode,
+        active_target_hwnd: Arc<AtomicIsize>,
         asks: Arc<AskManager>,
         pending_approval: Arc<Mutex<Option<PendingApproval>>>,
         next_approval_token: Arc<AtomicU64>,
@@ -589,6 +712,7 @@ impl TauriHuman {
             last_metrics: None,
             steps: 0,
             last_attempt_summary: None,
+            active_target_hwnd,
             asks,
             pending_approval,
             next_approval_token,
@@ -630,11 +754,16 @@ impl Human for TauriHuman {
             *slot = Some(PendingApproval { payload, tx });
         }
 
+        // Disarm Drive BEFORE showing 0VR1D3's own modal so physical mouse moves/clicks
+        // on Approve Action NEVER trip WH_MOUSE_LL -> paused = true.
+        // The physical mouse hook remains active to verify real hardware clicks.
+        let was_drive_active = global_safety().is_drive_active();
+        global_safety().set_drive_active(false);
+        global_safety().set_approval_active(true);
+
         self.previous_step = Some(self.active_step.clone());
         self.active_step = format!("Approval needed: {what}");
         self.emit("waiting_approval", why, false);
-
-        global_safety().set_approval_active(true);
 
         // Spawn lazy ApprovalCardWindow asynchronously so WebView2 never deadlocks.
         let handle = self.app.clone();
@@ -673,7 +802,18 @@ impl Human for TauriHuman {
             }
         }
         close_approval_card_async(&self.app);
+
         if decision && !global_safety().is_cancelled() {
+            // Clean post-approval handoff:
+            // 1. Wait up to 500 ms for physical LMB / modifiers to release.
+            windows_backend::wait_release_for_handoff();
+            // 2. Restore foreground focus to locked target_hwnd before post-approval observe().
+            let target = self.active_target_hwnd.load(Ordering::SeqCst);
+            if matches!(self.mode, Mode::Drive | Mode::Guide) {
+                restore_target_focus_after_ui(target);
+            }
+            // 3. Re-anchor cursor, clear paused, start 400 ms grace, and THEN re-arm Drive.
+            global_safety().resume_for_handoff(was_drive_active);
             self.emit("thinking", "Approved — executing action", false);
         }
         decision
@@ -690,6 +830,10 @@ impl Human for TauriHuman {
         };
         let token = payload.token;
 
+        // Disarm Drive while CommandBarWindow ask prompt is open so typing/clicking our UI never pauses.
+        let was_drive_active = global_safety().is_drive_active();
+        global_safety().set_drive_active(false);
+
         self.previous_step = Some(self.active_step.clone());
         self.active_step = question.to_string();
         self.emit("waiting_approval", "Waiting for your reply", false);
@@ -702,6 +846,13 @@ impl Human for TauriHuman {
 
         let _ = self.app.emit(ASK_EVENT, Option::<AskPayload>::None);
         if reply.is_some() && !global_safety().is_cancelled() {
+            hide_command_bar(&self.app);
+            windows_backend::wait_release_for_handoff();
+            let target = self.active_target_hwnd.load(Ordering::SeqCst);
+            if matches!(self.mode, Mode::Drive | Mode::Guide) {
+                restore_target_focus_after_ui(target);
+            }
+            global_safety().resume_for_handoff(was_drive_active);
             self.emit("thinking", "Reply received — continuing", false);
         }
         reply
@@ -719,6 +870,7 @@ impl Human for TauriHuman {
         }
         let reason = global_safety().pause_reason_string();
         eprintln!("[0VR1D3] [PAUSED] {reason}");
+        global_safety().set_drive_active(false);
         self.emit(
             "paused",
             &format!("Paused — physical input detected ({reason})"),
@@ -728,6 +880,14 @@ impl Human for TauriHuman {
             thread::sleep(Duration::from_millis(50));
         }
         if !global_safety().is_cancelled() {
+            // Clean post-resume handoff: wait for mouse/key release, restore focus, re-anchor,
+            // start 400 ms grace, and ONLY THEN re-arm Drive.
+            windows_backend::wait_release_for_handoff();
+            let target = self.active_target_hwnd.load(Ordering::SeqCst);
+            if self.mode == Mode::Drive {
+                restore_target_focus_after_ui(target);
+            }
+            global_safety().resume_for_handoff(self.mode == Mode::Drive);
             self.emit("thinking", "Resumed", false);
         }
     }
@@ -864,10 +1024,12 @@ fn start_task(
             if mode != Mode::DryRun {
                 thread::sleep(Duration::from_millis(80));
             }
+            let active_target_hwnd = Arc::new(AtomicIsize::new(saved_external_hwnd));
             global_safety().start_new_task(mode == Mode::Drive);
             let mut human = TauriHuman::new(
                 app.clone(),
                 mode,
+                Arc::clone(&active_target_hwnd),
                 Arc::clone(&asks),
                 pending_approval,
                 next_approval_token,
@@ -905,9 +1067,9 @@ fn start_task(
                     }
                 };
 
-            let mut backend = WindowsBackend::new();
+            let mut inner_backend = WindowsBackend::new();
             if saved_external_hwnd != 0 {
-                backend.set_target_hwnd(saved_external_hwnd);
+                inner_backend.set_target_hwnd(saved_external_hwnd);
                 // Restore foreground to the external target in Drive/Guide only.
                 // NEVER steal focus in Background mode.
                 if matches!(mode, Mode::Drive | Mode::Guide) {
@@ -915,8 +1077,15 @@ fn start_task(
                     thread::sleep(Duration::from_millis(60));
                 }
             } else {
-                let _ = backend.capture_target_window();
+                let _ = inner_backend.capture_target_window();
             }
+            if let Some(hwnd) = inner_backend.target_hwnd() {
+                active_target_hwnd.store(hwnd, Ordering::SeqCst);
+            }
+            let mut backend = TrackingBackend {
+                inner: inner_backend,
+                active_target_hwnd,
+            };
             let cfg = PolicyConfig::default();
 
             let result = engine::run(
@@ -928,7 +1097,7 @@ fn start_task(
                 &cfg,
                 global_safety().cancel_flag(),
             );
-            backend.hide_overlay();
+            backend.inner.hide_overlay();
             asks.cancel_active();
             let _ = app.emit(ASK_EVENT, Option::<AskPayload>::None);
 
@@ -1320,6 +1489,9 @@ pub fn run() {
             set_active_provider,
             set_active_models,
             set_prefer_fastest_text,
+            set_smart_auto,
+            suggest_best_models,
+            apply_model_suggestion,
             save_api_key,
             has_api_key,
             delete_api_key,

@@ -1,6 +1,7 @@
 //! Wire-format backends for Gemini REST v1beta and OpenAI-compatible APIs (Groq, NIM, OpenRouter).
 
 use crate::prompt::{gemini_tools_json_for_mode, openai_tools_json_for_mode};
+use crate::quota::{QuotaTracker, RateLimitHeaders};
 use crate::types::{scrub_secret, ApiKey, ConnectorError, ModelInfo, Provider, ToolCall};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
@@ -32,6 +33,7 @@ pub(crate) struct ToolRequest<'a> {
     pub allow_vision: bool,
     pub reminder: Option<&'a str>,
     pub timeout: Duration,
+    pub quota: Option<&'a QuotaTracker>,
 }
 
 /// Wire-format abstraction cleanly separating Gemini REST from OpenAI-compatible endpoints.
@@ -49,6 +51,7 @@ pub(crate) trait ProviderBackend: Send + Sync {
         api_key: &'a ApiKey,
         system: Option<&'a str>,
         prompt: &'a str,
+        quota: Option<&'a QuotaTracker>,
     ) -> BoxFuture<'a, Result<String, ConnectorError>>;
 
     fn request_tool_call<'a>(
@@ -207,8 +210,14 @@ fn map_http_error(
                 message: format!("model does not support tool calling: {message}"),
             };
         }
-        if lower.contains("tool call validation failed")
+        if lower.contains("tool_use_failed")
+            || lower.contains("tool choice is required")
+            || lower.contains("did not call a tool")
+            || lower.contains("tool call validation failed")
             || lower.contains("not in request.tools")
+            || lower_body.contains("tool_use_failed")
+            || lower_body.contains("tool choice is required")
+            || lower_body.contains("did not call a tool")
             || lower_body.contains("tool call validation failed")
             || lower_body.contains("not in request.tools")
         {
@@ -300,7 +309,7 @@ fn map_reqwest_error(err: reqwest::Error, api_key: &ApiKey) -> ConnectorError {
 async fn send_with_stale_retry<F>(
     build: F,
     api_key: &ApiKey,
-) -> Result<(StatusCode, Option<String>, String), ConnectorError>
+) -> Result<(StatusCode, Option<String>, RateLimitHeaders, String), ConnectorError>
 where
     F: Fn() -> reqwest::RequestBuilder,
 {
@@ -313,8 +322,9 @@ where
                     .get(reqwest::header::RETRY_AFTER)
                     .and_then(|v| v.to_str().ok())
                     .map(str::to_string);
+                let rate_limits = RateLimitHeaders::from_header_map(resp.headers());
                 match resp.text().await {
-                    Ok(body) => return Ok((status, retry_after, body)),
+                    Ok(body) => return Ok((status, retry_after, rate_limits, body)),
                     Err(err) if attempt == 0 && is_stale_connection_error(&err) => continue,
                     Err(err) => return Err(map_reqwest_error(err, api_key)),
                 }
@@ -626,7 +636,7 @@ impl ProviderBackend for GeminiBackend {
         Box::pin(async move {
             ensure_non_empty_key(api_key)?;
             let url = format!("{}/models?pageSize=200", self.base_url);
-            let (status, retry_after, body) = send_with_stale_retry(
+            let (status, retry_after, _rate_limits, body) = send_with_stale_retry(
                 || client.get(&url).header("x-goog-api-key", api_key.expose()),
                 api_key,
             )
@@ -692,6 +702,7 @@ impl ProviderBackend for GeminiBackend {
         api_key: &'a ApiKey,
         system: Option<&'a str>,
         prompt: &'a str,
+        quota: Option<&'a QuotaTracker>,
     ) -> BoxFuture<'a, Result<String, ConnectorError>> {
         Box::pin(async move {
             ensure_non_empty_key(api_key)?;
@@ -709,7 +720,7 @@ impl ProviderBackend for GeminiBackend {
                 });
             }
             apply_gemini_generation_config(&mut payload, &model_id);
-            let val = post_gemini(client, &url, api_key, &payload, None).await?;
+            let val = post_gemini(client, &model_id, &url, api_key, &payload, None, quota).await?;
             let text = extract_gemini_text(&val).ok_or_else(|| {
                 ConnectorError::BadResponse("Gemini response contained no text output".into())
             })?;
@@ -760,7 +771,16 @@ impl ProviderBackend for GeminiBackend {
                 }
             });
             apply_gemini_generation_config(&mut payload, &model_id);
-            let val = post_gemini(client, &url, api_key, &payload, Some(req.timeout)).await?;
+            let val = post_gemini(
+                client,
+                &model_id,
+                &url,
+                api_key,
+                &payload,
+                Some(req.timeout),
+                req.quota,
+            )
+            .await?;
             let mut tool_calls = Vec::new();
             if let Some(resp_parts) = val
                 .get("candidates")
@@ -795,12 +815,14 @@ impl ProviderBackend for GeminiBackend {
 
 async fn post_gemini_once(
     client: &Client,
+    model_id: &str,
     url: &str,
     api_key: &ApiKey,
     payload: &Value,
     timeout: Option<Duration>,
+    quota: Option<&QuotaTracker>,
 ) -> Result<Value, ConnectorError> {
-    let (status, retry_after, body) = send_with_stale_retry(
+    let (status, retry_after, rate_limits, body) = send_with_stale_retry(
         || {
             let mut req = client
                 .post(url)
@@ -814,6 +836,9 @@ async fn post_gemini_once(
         api_key,
     )
     .await?;
+    if let Some(q) = quota {
+        q.record_headers(Provider::Gemini, model_id, &rate_limits);
+    }
     if !status.is_success() {
         return Err(map_http_error(
             Provider::Gemini,
@@ -830,12 +855,14 @@ async fn post_gemini_once(
 
 async fn post_gemini(
     client: &Client,
+    model_id: &str,
     url: &str,
     api_key: &ApiKey,
     payload: &Value,
     timeout: Option<Duration>,
+    quota: Option<&QuotaTracker>,
 ) -> Result<Value, ConnectorError> {
-    match post_gemini_once(client, url, api_key, payload, timeout).await {
+    match post_gemini_once(client, model_id, url, api_key, payload, timeout, quota).await {
         Ok(val) => Ok(val),
         Err(err) if is_thinking_config_400(&err) => {
             let mut fallback = payload.clone();
@@ -845,7 +872,7 @@ async fn post_gemini(
             {
                 cfg.remove("thinkingConfig");
             }
-            post_gemini_once(client, url, api_key, &fallback, timeout).await
+            post_gemini_once(client, model_id, url, api_key, &fallback, timeout, quota).await
         }
         Err(err) => Err(err),
     }
@@ -896,7 +923,7 @@ impl ProviderBackend for OpenAiCompatBackend {
         Box::pin(async move {
             ensure_non_empty_key(api_key)?;
             let url = format!("{}/models", self.base_url);
-            let (status, retry_after, body) =
+            let (status, retry_after, _rate_limits, body) =
                 send_with_stale_retry(|| client.get(&url).bearer_auth(api_key.expose()), api_key)
                     .await?;
             if !status.is_success() {
@@ -954,6 +981,7 @@ impl ProviderBackend for OpenAiCompatBackend {
         api_key: &'a ApiKey,
         system: Option<&'a str>,
         prompt: &'a str,
+        quota: Option<&'a QuotaTracker>,
     ) -> BoxFuture<'a, Result<String, ConnectorError>> {
         Box::pin(async move {
             ensure_non_empty_key(api_key)?;
@@ -967,7 +995,17 @@ impl ProviderBackend for OpenAiCompatBackend {
                 "model": model,
                 "messages": messages
             });
-            let val = post_openai(client, self.provider, &url, api_key, &payload, None).await?;
+            let val = post_openai(OpenAiPost {
+                client,
+                provider: self.provider,
+                model,
+                url: &url,
+                api_key,
+                payload: &payload,
+                timeout: None,
+                quota,
+            })
+            .await?;
             let text = val
                 .get("choices")
                 .and_then(Value::as_array)
@@ -1022,14 +1060,16 @@ impl ProviderBackend for OpenAiCompatBackend {
                 "tool_choice": "required",
                 "parallel_tool_calls": false
             });
-            let val = post_openai(
+            let val = post_openai(OpenAiPost {
                 client,
-                self.provider,
-                &url,
+                provider: self.provider,
+                model,
+                url: &url,
                 api_key,
-                &payload,
-                Some(req.timeout),
-            )
+                payload: &payload,
+                timeout: Some(req.timeout),
+                quota: req.quota,
+            })
             .await?;
             let message = val
                 .get("choices")
@@ -1079,35 +1119,46 @@ impl ProviderBackend for OpenAiCompatBackend {
     }
 }
 
-async fn post_openai(
-    client: &Client,
+struct OpenAiPost<'a> {
+    client: &'a Client,
     provider: Provider,
-    url: &str,
-    api_key: &ApiKey,
-    payload: &Value,
+    model: &'a str,
+    url: &'a str,
+    api_key: &'a ApiKey,
+    payload: &'a Value,
     timeout: Option<Duration>,
-) -> Result<Value, ConnectorError> {
-    let (status, retry_after, body) = send_with_stale_retry(
+    quota: Option<&'a QuotaTracker>,
+}
+
+async fn post_openai(call: OpenAiPost<'_>) -> Result<Value, ConnectorError> {
+    let (status, retry_after, rate_limits, body) = send_with_stale_retry(
         || {
-            let mut req = client.post(url).bearer_auth(api_key.expose()).json(payload);
-            if let Some(t) = timeout {
+            let mut req = call
+                .client
+                .post(call.url)
+                .bearer_auth(call.api_key.expose())
+                .json(call.payload);
+            if let Some(t) = call.timeout {
                 req = req.timeout(t);
             }
             req
         },
-        api_key,
+        call.api_key,
     )
     .await?;
+    if let Some(q) = call.quota {
+        q.record_headers(call.provider, call.model, &rate_limits);
+    }
     if !status.is_success() {
         return Err(map_http_error(
-            provider,
+            call.provider,
             status,
             retry_after.as_deref(),
             &body,
-            api_key,
+            call.api_key,
             true,
         ));
     }
     serde_json::from_str(&body)
-        .map_err(|e| ConnectorError::BadResponse(format!("invalid {provider} JSON: {e}")))
+        .map_err(|e| ConnectorError::BadResponse(format!("invalid {} JSON: {e}", call.provider)))
 }

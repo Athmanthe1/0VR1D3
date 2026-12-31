@@ -17,8 +17,8 @@ pub const MAX_NAME_CHARS: usize = 80;
 pub const MAX_VALUE_CHARS: usize = 200;
 /// Maximum number of tree nodes visited in one UIA walk (bounded so `observe()` stays < 150 ms).
 pub const MAX_WALK_NODES: usize = 600;
-/// Maximum number of repetitive `listitem`/`dataitem`/`row` siblings kept in Tier 3 so inbox
-/// rows can never starve dialogs, inputs, or buttons.
+/// Maximum number of repetitive `listitem`/`dataitem`/`row`/`treeitem` siblings kept per container
+/// in Tier 3 so inbox rows can never starve dialogs, inputs, or buttons.
 pub const MAX_REPETITIVE_ROWS: usize = 20;
 /// Minimum visible width/height (exclusive threshold: `<= 2` is dropped).
 pub const MIN_ELEMENT_DIM_PX: i32 = 2;
@@ -139,6 +139,8 @@ pub struct ObservedCandidate {
     pub in_dialog: bool,
     pub has_focus: bool,
     pub in_focused_container: bool,
+    /// Owning UIA container node ID used to cap repetitive siblings per container.
+    pub container_id: usize,
 }
 
 impl ObservedCandidate {
@@ -148,6 +150,7 @@ impl ObservedCandidate {
             in_dialog: false,
             has_focus: false,
             in_focused_container: false,
+            container_id: 0,
         }
     }
 }
@@ -206,8 +209,8 @@ pub fn clip_element_to_viewport(rect: &Rect, viewport: &Rect) -> Option<Rect> {
 
 /// Priority tier for selecting up to [`MAX_ELEMENTS`] controls from a large DOM tree:
 /// - **Tier 1:** Open popup/dialog/flyout/menu descendants OR focused element & its container.
-/// - **Tier 2:** Interactive inputs & buttons inside the active content area.
-/// - **Tier 3:** Browser chrome, static text, and repetitive list/data/row items (capped).
+/// - **Tier 2:** Interactive inputs, buttons, and non-empty readout/status/display `text` elements.
+/// - **Tier 3:** Browser chrome and repetitive list/data/row/treeitem siblings (capped per container).
 pub fn element_priority_tier(cand: &ObservedCandidate) -> u8 {
     let role = cand.element.role.as_str();
     if cand.in_dialog
@@ -216,6 +219,17 @@ pub fn element_priority_tier(cand: &ObservedCandidate) -> u8 {
         || matches!(role, "dialog" | "window" | "menu")
     {
         return 1;
+    }
+    if matches!(role, "text" | "status" | "statusbar") {
+        let has_name = !cand.element.name.trim().is_empty();
+        let has_val = cand
+            .element
+            .value
+            .as_deref()
+            .is_some_and(|v| !v.trim().is_empty());
+        if has_name || has_val {
+            return 2;
+        }
     }
     if matches!(
         role,
@@ -238,14 +252,14 @@ pub fn element_priority_tier(cand: &ObservedCandidate) -> u8 {
     3
 }
 
-/// Returns `true` for repetitive sibling row roles capped in Tier 3.
+/// Returns `true` for repetitive sibling row roles capped per container in Tier 3.
 pub fn is_repetitive_row_role(role: &str) -> bool {
-    matches!(role, "listitem" | "dataitem" | "row")
+    matches!(role, "listitem" | "dataitem" | "row" | "treeitem")
 }
 
 /// Select up to `max_elements` visible controls using viewport clipping, 3-tier priority
-/// ordering, Tier 3 repetitive row capping ([`MAX_REPETITIVE_ROWS`]), consecutive static-text
-/// deduplication, password redaction, and sequential 1-based ID assignment.
+/// ordering, Tier 3 per-container repetitive row capping ([`MAX_REPETITIVE_ROWS`]),
+/// consecutive static-text deduplication, password redaction, and sequential 1-based ID assignment.
 pub fn select_prioritized_elements(
     candidates: Vec<ObservedCandidate>,
     viewport: Option<&Rect>,
@@ -254,7 +268,8 @@ pub fn select_prioritized_elements(
     let mut tier1 = Vec::new();
     let mut tier2 = Vec::new();
     let mut tier3 = Vec::new();
-    let mut tier3_rows: usize = 0;
+    let mut tier3_rows_by_container: std::collections::HashMap<usize, usize> =
+        std::collections::HashMap::new();
 
     for mut cand in candidates {
         cand.element = sanitize_element(cand.element);
@@ -277,10 +292,13 @@ pub fn select_prioritized_elements(
             2 => tier2.push(cand.element),
             _ => {
                 if is_repetitive_row_role(&cand.element.role) {
-                    if tier3_rows >= MAX_REPETITIVE_ROWS {
+                    let count = tier3_rows_by_container
+                        .entry(cand.container_id)
+                        .or_insert(0);
+                    if *count >= MAX_REPETITIVE_ROWS {
                         continue;
                     }
-                    tier3_rows += 1;
+                    *count += 1;
                 }
                 tier3.push(cand.element);
             }
@@ -437,8 +455,8 @@ pub fn should_keep_element(role: &str, name: &str, value: Option<&str>, is_passw
         "button" | "edit" | "checkbox" | "radiobutton" | "combobox" | "hyperlink" | "menuitem"
         | "listitem" | "treeitem" | "tabitem" | "slider" | "spinner" | "splitbutton"
         | "document" | "dataitem" | "headeritem" | "calendar" | "row" => true,
-        // Keep short visible text labels when they have content.
-        "text" => has_name || has_value,
+        // Keep short visible text labels and status readouts when they have content.
+        "text" | "status" => has_name || has_value,
         // Skip structural containers completely to keep UIA snapshots crisp.
         "window" | "pane" | "group" | "toolbar" | "menubar" | "menu" | "list" | "tree" | "tab"
         | "datagrid" | "table" | "header" | "statusbar" | "titlebar" | "scrollbar"
@@ -1145,6 +1163,7 @@ mod tests {
                 in_dialog: true,
                 has_focus: idx == 0,
                 in_focused_container: false,
+                container_id: 99,
             });
         }
 
@@ -1167,6 +1186,59 @@ mod tests {
         assert_eq!(row_count, MAX_REPETITIVE_ROWS);
         assert_eq!(selected.len(), 4 + 1 + MAX_REPETITIVE_ROWS);
         assert_eq!(selected[0].id, 1);
+    }
+
+    #[test]
+    fn priority_tier_preserves_calculator_display_readout_above_rows() {
+        let viewport = Rect {
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 1080,
+        };
+        let mut candidates: Vec<ObservedCandidate> = (0..130)
+            .map(|i| ObservedCandidate {
+                element: Element {
+                    id: i,
+                    key: format!("item-{i}"),
+                    role: "treeitem".into(),
+                    name: format!("History {i}"),
+                    enabled: true,
+                    rect: Rect {
+                        x: 20,
+                        y: 100,
+                        w: 200,
+                        h: 32,
+                    },
+                    ..Default::default()
+                },
+                in_dialog: false,
+                has_focus: false,
+                in_focused_container: false,
+                container_id: 5,
+            })
+            .collect();
+        candidates.push(ObservedCandidate::plain(Element {
+            id: 200,
+            key: "calc-display".into(),
+            role: "text".into(),
+            name: "Display is 1".into(),
+            value: None,
+            enabled: true,
+            is_password: false,
+            rect: Rect {
+                x: 40,
+                y: 40,
+                w: 300,
+                h: 60,
+            },
+        }));
+
+        let selected = select_prioritized_elements(candidates, Some(&viewport), MAX_ELEMENTS);
+        assert_eq!(selected[0].role, "text");
+        assert_eq!(selected[0].name, "Display is 1");
+        let tree_count = selected.iter().filter(|e| e.role == "treeitem").count();
+        assert_eq!(tree_count, MAX_REPETITIVE_ROWS);
     }
 
     #[test]

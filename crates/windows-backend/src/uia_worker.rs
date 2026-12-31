@@ -1109,6 +1109,7 @@ fn observe_on_mta_thread(
                             in_dialog: is_dialog_or_menu,
                             has_focus,
                             in_focused_container: false,
+                            container_id: parent_id,
                         },
                         parent_id,
                     ));

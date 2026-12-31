@@ -415,3 +415,65 @@ fn turn_one_skips_outline_and_emits_step_metrics() {
     assert_eq!(guide_backend.done.len(), 1);
     assert_eq!(guide_human.metrics.len(), 2);
 }
+
+#[test]
+fn press_keys_normalizes_aliases_and_keeps_delete_asking() {
+    let c = Config::default();
+    let chrome = screen("chrome.exe", vec![]);
+    let notepad = screen("notepad.exe", vec![]);
+
+    assert_eq!(policy::normalize_key_chord("Esc"), "escape");
+    assert_eq!(policy::normalize_key_chord("Return"), "enter");
+    assert_eq!(policy::normalize_key_chord("PgUp"), "pageup");
+    assert_eq!(policy::normalize_key_chord("PgDn"), "pagedown");
+    assert_eq!(policy::normalize_key_chord("Del"), "delete");
+
+    assert_eq!(
+        policy::check(&Action::PressKeys { keys: "Esc".into() }, &chrome, &c),
+        Verdict::Allow
+    );
+    assert_eq!(
+        policy::check(
+            &Action::PressKeys {
+                keys: "PgUp".into()
+            },
+            &chrome,
+            &c
+        ),
+        Verdict::Allow
+    );
+    assert_eq!(
+        policy::check(
+            &Action::PressKeys {
+                keys: "PgDn".into()
+            },
+            &chrome,
+            &c
+        ),
+        Verdict::Allow
+    );
+    assert_eq!(
+        policy::check(
+            &Action::PressKeys {
+                keys: "Return".into()
+            },
+            &notepad,
+            &c
+        ),
+        Verdict::Allow
+    );
+    assert!(matches!(
+        policy::check(
+            &Action::PressKeys {
+                keys: "delete".into()
+            },
+            &notepad,
+            &c
+        ),
+        Verdict::Ask(_)
+    ));
+    assert!(matches!(
+        policy::check(&Action::PressKeys { keys: "Del".into() }, &notepad, &c),
+        Verdict::Ask(_)
+    ));
+}

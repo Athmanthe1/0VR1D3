@@ -94,6 +94,13 @@ pub fn wait_until_start_keys_released() {
     crate::input_drive::wait_start_keys_released();
 }
 
+/// Wait up to 500 ms for physical mouse buttons and modifier keys to be released after
+/// clicking Approve or Resume so the release never leaks into the target app (no-op on Linux).
+pub fn wait_release_for_handoff() {
+    #[cfg(windows)]
+    crate::input_drive::wait_release_for_handoff();
+}
+
 /// Flush any buffered console keystrokes before interactive CLI approval prompts
 /// so stray newlines never auto-decline (no-op on non-Windows hosts or redirected pipes).
 pub fn flush_stdin_buffer() {
@@ -726,6 +733,52 @@ impl WindowsBackend {
         }
     }
 
+    /// Poll up to 1.5s (every 150 ms) after `open_app` until a newly launched WinUI/XAML window
+    /// (e.g. Windows Settings) exposes at least 3 visible interactive UIA controls.
+    #[cfg(windows)]
+    fn wait_for_window_controls(&mut self, hwnd: isize, cancel: &AtomicBool) {
+        let deadline = Instant::now() + Duration::from_millis(1_500);
+        let poll = Duration::from_millis(150);
+        let is_interactive = |role: &str| {
+            matches!(
+                role,
+                "button"
+                    | "edit"
+                    | "combobox"
+                    | "hyperlink"
+                    | "menuitem"
+                    | "checkbox"
+                    | "radiobutton"
+                    | "tabitem"
+                    | "listitem"
+                    | "treeitem"
+                    | "slider"
+                    | "spinner"
+                    | "splitbutton"
+                    | "document"
+                    | "dataitem"
+            )
+        };
+        while Instant::now() < deadline {
+            if cancel.load(Ordering::SeqCst) {
+                return;
+            }
+            if let Ok(snap) = self.uia.observe(hwnd, &self.policy) {
+                let interactive_count = snap
+                    .elements
+                    .iter()
+                    .filter(|e| is_interactive(&e.role))
+                    .count();
+                if interactive_count >= 3 {
+                    return;
+                }
+            }
+            if !sleep_interruptible(poll, cancel) {
+                return;
+            }
+        }
+    }
+
     #[cfg(windows)]
     fn perform_open_app(&mut self, name: &str, cancel: &AtomicBool) -> Outcome {
         let before: std::collections::HashSet<isize> = crate::uia_worker::enumerate_windows()
@@ -753,11 +806,14 @@ impl WindowsBackend {
                         && (window_matches_app_query(w, &launched_name)
                             || window_matches_app_query(w, name))
                 }) {
-                    self.target_hwnd = Some(new_match.hwnd);
+                    let hwnd = new_match.hwnd;
+                    let app = new_match.app.clone();
+                    self.target_hwnd = Some(hwnd);
                     self.last_capture = None;
-                    let _ = crate::uia_worker::focus_hwnd(new_match.hwnd);
+                    let _ = crate::uia_worker::focus_hwnd(hwnd);
+                    self.wait_for_window_controls(hwnd, cancel);
                     crate::safety_state::global_safety().mark_launch_mouse_grace();
-                    return Outcome::Done(format!("opened {launched_name} ({})", new_match.app));
+                    return Outcome::Done(format!("opened {launched_name} ({app})"));
                 }
                 // 2) Otherwise accept any newly appeared eligible window.
                 if let Some(new_win) = windows.iter().find(|w| {
@@ -765,11 +821,14 @@ impl WindowsBackend {
                         && !crate::model::is_window_blocked(w, &self.policy)
                         && !before.contains(&w.hwnd)
                 }) {
-                    self.target_hwnd = Some(new_win.hwnd);
+                    let hwnd = new_win.hwnd;
+                    let app = new_win.app.clone();
+                    self.target_hwnd = Some(hwnd);
                     self.last_capture = None;
-                    let _ = crate::uia_worker::focus_hwnd(new_win.hwnd);
+                    let _ = crate::uia_worker::focus_hwnd(hwnd);
+                    self.wait_for_window_controls(hwnd, cancel);
                     crate::safety_state::global_safety().mark_launch_mouse_grace();
-                    return Outcome::Done(format!("opened {launched_name} ({})", new_win.app));
+                    return Outcome::Done(format!("opened {launched_name} ({app})"));
                 }
                 // 3) If the app reused an existing window, switch target and bring it forward.
                 if let Some(existing) = windows.iter().find(|w| {
@@ -778,14 +837,14 @@ impl WindowsBackend {
                         && (window_matches_app_query(w, &launched_name)
                             || window_matches_app_query(w, name))
                 }) {
-                    self.target_hwnd = Some(existing.hwnd);
+                    let hwnd = existing.hwnd;
+                    let app = existing.app.clone();
+                    self.target_hwnd = Some(hwnd);
                     self.last_capture = None;
-                    let _ = crate::uia_worker::focus_hwnd(existing.hwnd);
+                    let _ = crate::uia_worker::focus_hwnd(hwnd);
+                    self.wait_for_window_controls(hwnd, cancel);
                     crate::safety_state::global_safety().mark_launch_mouse_grace();
-                    return Outcome::Done(format!(
-                        "switched to {launched_name} ({})",
-                        existing.app
-                    ));
+                    return Outcome::Done(format!("switched to {launched_name} ({app})"));
                 }
             }
         }

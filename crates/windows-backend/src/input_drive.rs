@@ -29,8 +29,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL,
     MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
     MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT, VIRTUAL_KEY,
-    VK_CONTROL, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL, VK_RETURN,
-    VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
+    VK_CONTROL, VK_LBUTTON, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MBUTTON, VK_MENU,
+    VK_RBUTTON, VK_RCONTROL, VK_RETURN, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetAncestor, GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId, GA_ROOT, WHEEL_DELTA,
@@ -312,6 +312,23 @@ pub fn wait_start_keys_released() {
     let deadline = Instant::now() + Duration::from_millis(MODIFIER_WAIT_MAX_MS);
     while any_start_key_down() && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Wait up to 500 ms for physical mouse buttons (`L`/`R`/`M`) and modifier keys
+/// (`Ctrl`, `Alt`, `Shift`, `Win`) to be released after clicking Approve or Resume
+/// so the trailing button release never leaks into the target app.
+pub fn wait_release_for_handoff() {
+    let deadline = Instant::now() + Duration::from_millis(500);
+    let buttons = [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON];
+    while Instant::now() < deadline {
+        let btn_down = buttons
+            .iter()
+            .any(|vk| (unsafe { GetAsyncKeyState(vk.0 as i32) } as u16 & 0x8000) != 0);
+        if !btn_down && !any_modifier_down() {
+            return;
+        }
+        thread::sleep(Duration::from_millis(15));
     }
 }
 

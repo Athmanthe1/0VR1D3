@@ -32,6 +32,8 @@ pub const MOUSE_MOVE_WINDOW_MS: u64 = 300;
 /// Grace window (ms) after normal `SendInput` click/move completes during which OS-synthesized
 /// `WM_MOUSEMOVE` events re-anchor without pausing.
 pub const MOUSE_MOVE_GRACE_MS: u64 = 350;
+/// Grace window (ms) after post-approval or post-resume handoff before physical mouse moves pause Drive.
+pub const HANDOFF_MOUSE_GRACE_MS: u64 = 400;
 /// Extended grace window (ms) after `open_app`, `open_url`, or `focus_window` so browser/app
 /// activation cursor warps (e.g., `dx=-41`) never falsely pause `Drive`.
 /// Physical `Esc x2`, button clicks, wheel events, and key presses stay live immediately.
@@ -420,6 +422,15 @@ impl SafetyState {
         self.approval_esc_declined.store(false, Ordering::Release);
     }
 
+    /// Set whether Drive-mode takeover detection is armed.
+    ///
+    /// While `false` (e.g., during 0VR1D3's own Approval Card or Ask User modal),
+    /// physical mouse clicks are still recorded for approval verification, but
+    /// movement/clicks/keys never trip `paused = true`.
+    pub fn set_drive_active(&self, active: bool) {
+        self.drive_active.store(active, Ordering::Release);
+    }
+
     /// Set whether an approval card is currently visible and awaiting a decision.
     pub fn set_approval_active(&self, active: bool) {
         if active {
@@ -450,6 +461,33 @@ impl SafetyState {
     /// Resume a paused `Drive` task after user takeover, syncing anchor from `GetCursorPos()`.
     pub fn resume(&self) {
         self.resume_with_cursor(platform_cursor_pos(), monotonic_ms());
+    }
+
+    /// Clean post-approval / post-resume handoff (testable cross-platform):
+    /// re-anchor cursor, clear `paused = false`, start a 400 ms mouse-move grace window,
+    /// and ONLY THEN re-arm `drive_active` (if `arm_drive` is true).
+    pub fn resume_for_handoff_with_cursor(
+        &self,
+        arm_drive: bool,
+        cursor: Option<(i32, i32)>,
+        now_ms: u64,
+    ) {
+        self.clear_pause_reason();
+        self.reset_move_tracking(cursor);
+        self.reanchor_on_grace_exit.store(false, Ordering::Release);
+        self.move_grace_until_plus_one.store(
+            now_ms
+                .saturating_add(HANDOFF_MOUSE_GRACE_MS)
+                .saturating_add(1),
+            Ordering::Release,
+        );
+        self.paused.store(false, Ordering::Release);
+        self.drive_active.store(arm_drive, Ordering::Release);
+    }
+
+    /// Platform convenience wrapper reading `GetCursorPos()` and `monotonic_ms()`.
+    pub fn resume_for_handoff(&self, arm_drive: bool) {
+        self.resume_for_handoff_with_cursor(arm_drive, platform_cursor_pos(), monotonic_ms());
     }
 
     /// Sync the mouse anchor and apply a 350 ms `WM_MOUSEMOVE` grace window after
@@ -1119,5 +1157,50 @@ mod tests {
         s.on_key_event(VK_ESCAPE_CODE, true, true, 2_320);
         s.on_key_event(VK_ESCAPE_CODE, true, true, 2_420);
         assert!(s.is_cancelled());
+    }
+
+    #[test]
+    fn disarmed_drive_suppresses_pause_while_recording_physical_approval_clicks() {
+        let s = SafetyState::new();
+        let btn = Rect {
+            x: 300,
+            y: 400,
+            w: 120,
+            h: 40,
+        };
+        s.start_new_task_with_cursor(true, Some((100, 100)));
+        // Disarm Drive before showing 0VR1D3's own Approval Card or Ask User modal.
+        s.set_drive_active(false);
+        assert!(!s.is_drive_active());
+
+        // Physical mouse move, click, and typing while disarmed MUST NOT set paused = true.
+        s.on_mouse_event(MouseEventKind::Move, 350, 420, true, 1_000);
+        s.on_mouse_event(MouseEventKind::LeftDown, 350, 420, true, 1_020);
+        s.on_mouse_event(MouseEventKind::LeftUp, 350, 420, true, 1_050);
+        s.on_key_event(0x41, true, true, 1_060);
+        assert!(!s.is_paused());
+
+        // Physical click IS still recorded and accepted by the approval gate.
+        assert_eq!(
+            s.verify_physical_click(&btn, 1_100, PHYSICAL_CLICK_WINDOW_MS),
+            PhysicalClickVerdict::Accepted {
+                x: 350,
+                y: 420,
+                age_ms: 50
+            }
+        );
+
+        // Post-approval handoff clears paused, re-anchors, applies 400 ms move grace, and re-arms Drive.
+        s.resume_for_handoff_with_cursor(true, Some((350, 420)), 1_200);
+        assert!(!s.is_paused());
+        assert!(s.is_drive_active());
+        assert_eq!(s.current_anchor(), Some((350, 420)));
+
+        // Move inside 400 ms handoff grace window re-anchors without pausing.
+        s.on_mouse_event(MouseEventKind::Move, 500, 500, true, 1_500);
+        assert!(!s.is_paused());
+        // Move after 400 ms grace expires pauses normally.
+        s.on_mouse_event(MouseEventKind::Move, 600, 500, true, 1_650);
+        assert!(s.is_paused());
     }
 }

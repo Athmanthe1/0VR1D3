@@ -1,10 +1,12 @@
 //! High-level connector client and `exec_core::engine::Planner` implementation.
 
 use crate::prompt::{
-    format_outline_message, format_user_message, max_user_message_chars, parse_action,
-    parse_outline_lines, OUTLINE_PROMPT, SYSTEM_PROMPT, TOOL_RETRY_REMINDER,
+    estimate_tokens, format_outline_message, format_user_message, max_user_message_chars,
+    parse_action, parse_outline_lines, OUTLINE_PROMPT, SCHEMA_AND_SYSTEM_OVERHEAD_TOKENS,
+    SYSTEM_PROMPT, TOOL_RETRY_REMINDER,
 };
 use crate::providers::{GeminiBackend, OpenAiCompatBackend, ProviderBackend, ToolRequest};
+use crate::quota::{interleave_by_provider, HeadroomVerdict, QuotaTracker};
 use crate::types::{ApiKey, ConnectorError, ModelInfo, Provider, ProviderTarget};
 use exec_core::engine::{Planner, Turn};
 use exec_core::types::{Action, Snapshot};
@@ -18,6 +20,8 @@ use tokio::runtime::Runtime;
 pub const PRIMARY_TIMEOUT_WITH_BACKUP: Duration = Duration::from_secs(8);
 /// Per-attempt timeout when only a single candidate is configured (or on the final fallback call).
 pub const SINGLE_PROVIDER_TIMEOUT: Duration = Duration::from_secs(30);
+/// Maximum per-attempt timeout for the final healthy vision candidate (never hang on vision!).
+pub const VISION_FINAL_TIMEOUT: Duration = Duration::from_secs(15);
 /// Default cooldown applied to a `(provider, model)` target after Timeout / 5xx / 429.
 pub const CIRCUIT_BREAKER_COOLDOWN: Duration = Duration::from_secs(90);
 /// Upper cap on transient provider-supplied `Retry-After` cooldown durations.
@@ -135,7 +139,8 @@ struct Candidate {
 }
 
 /// HTTP model connector using `reqwest` + `rustls` (ring) with zero hard-coded model IDs.
-/// Cheaply `Clone`-able: shares the underlying `reqwest::Client` pool and circuit breaker.
+/// Cheaply `Clone`-able: shares the underlying `reqwest::Client` pool, circuit breaker,
+/// and persistent non-secret `QuotaTracker`.
 #[derive(Clone)]
 pub struct Connector {
     client: Client,
@@ -143,18 +148,28 @@ pub struct Connector {
     groq: OpenAiCompatBackend,
     nvidia_nim: OpenAiCompatBackend,
     breaker: CircuitBreaker,
+    quota: QuotaTracker,
 }
 
 impl Connector {
-    /// Construct a connector targeting the official Gemini, Groq, and NVIDIA NIM HTTPS endpoints.
+    /// Construct a connector targeting the official Gemini, Groq, and NVIDIA NIM HTTPS endpoints,
+    /// loading persistent non-secret model telemetry from `%LOCALAPPDATA%\0VR1D3\model_stats.json`.
     pub fn new() -> Result<Self, ConnectorError> {
-        Self::with_base_urls(&HashMap::new())
+        Self::with_base_urls_and_quota(&HashMap::new(), QuotaTracker::load_default())
     }
 
     /// Construct a connector with optional per-provider base URL overrides.
     ///
-    /// Intended for offline `#[cfg(test)]` loopback server tests.
+    /// Intended for offline `#[cfg(test)]` loopback server tests (uses pure in-memory quota state).
     pub fn with_base_urls(overrides: &HashMap<Provider, String>) -> Result<Self, ConnectorError> {
+        Self::with_base_urls_and_quota(overrides, QuotaTracker::in_memory())
+    }
+
+    /// Construct a connector with explicit base URL overrides and `QuotaTracker`.
+    pub fn with_base_urls_and_quota(
+        overrides: &HashMap<Provider, String>,
+        quota: QuotaTracker,
+    ) -> Result<Self, ConnectorError> {
         ensure_rustls_provider();
         let client = Client::builder()
             .connect_timeout(Duration::from_secs(10))
@@ -187,12 +202,18 @@ impl Connector {
             groq: OpenAiCompatBackend::new(Provider::Groq, groq_url),
             nvidia_nim: OpenAiCompatBackend::new(Provider::NvidiaNim, nvidia_url),
             breaker: CircuitBreaker::new(),
+            quota,
         })
     }
 
     /// Shared per-`(provider, model)` circuit breaker.
     pub fn circuit_breaker(&self) -> &CircuitBreaker {
         &self.breaker
+    }
+
+    /// Shared live rate-limit & persistent non-secret model telemetry tracker.
+    pub fn quota_tracker(&self) -> &QuotaTracker {
+        &self.quota
     }
 
     fn backend(&self, provider: Provider) -> &dyn ProviderBackend {
@@ -237,8 +258,16 @@ impl Connector {
                 "No model selected. Refresh models and choose one first.".into(),
             ));
         }
+        self.quota.record_request_sent(provider, model.trim());
         self.backend(provider)
-            .chat_once(&self.client, model.trim(), api_key, None, prompt)
+            .chat_once(
+                &self.client,
+                model.trim(),
+                api_key,
+                None,
+                prompt,
+                Some(&self.quota),
+            )
             .await
     }
 
@@ -259,6 +288,7 @@ impl Connector {
                 &target.api_key,
                 Some(OUTLINE_PROMPT),
                 &user_text,
+                Some(&self.quota),
             )
             .await?;
         Ok(parse_outline_lines(&reply))
@@ -310,6 +340,7 @@ impl Connector {
         let user_text = format_user_message(turn, max_chars);
         let backend = self.backend(provider);
 
+        self.quota.record_request_sent(provider, model);
         let first = backend
             .request_tool_call(
                 &self.client,
@@ -323,15 +354,33 @@ impl Connector {
                     allow_vision,
                     reminder: None,
                     timeout,
+                    quota: Some(&self.quota),
                 },
             )
             .await?;
 
+        let mut custom_reminder: Option<&'static str> = None;
         if let Some(call) = first.tool_calls.into_iter().next() {
-            return parse_action(&call.name, call.args);
+            match parse_action(&call.name, call.args) {
+                Ok(action) => return Ok(action),
+                Err(ConnectorError::InvalidArgs(msg))
+                    if call.name == "press_keys" && msg.contains("NEVER sentences") =>
+                {
+                    // Prompt the model once to immediately correct malformed `press_keys` -> `set_text`.
+                    self.quota.record_tool_failure(provider, model);
+                    custom_reminder = Some(
+                        "Invalid press_keys argument: NEVER pass sentences to press_keys. Call set_text to type text, or press_keys with a single key/chord like 'ctrl+s'.",
+                    );
+                }
+                Err(err) => {
+                    self.quota.record_tool_failure(provider, model);
+                    return Err(err);
+                }
+            }
         }
 
-        // No tool call came back: retry once with a reminder.
+        // No tool call (or sentence passed to press_keys): retry once with a reminder.
+        self.quota.record_request_sent(provider, model);
         let retry = backend
             .request_tool_call(
                 &self.client,
@@ -343,16 +392,22 @@ impl Connector {
                     mode: turn.mode,
                     image_png: turn.image,
                     allow_vision,
-                    reminder: Some(TOOL_RETRY_REMINDER),
+                    reminder: Some(custom_reminder.unwrap_or(TOOL_RETRY_REMINDER)),
                     timeout,
+                    quota: Some(&self.quota),
                 },
             )
             .await?;
 
         if let Some(call) = retry.tool_calls.into_iter().next() {
-            return parse_action(&call.name, call.args);
+            let parsed = parse_action(&call.name, call.args);
+            if parsed.is_err() {
+                self.quota.record_tool_failure(provider, model);
+            }
+            return parsed;
         }
 
+        self.quota.record_tool_failure(provider, model);
         let detail = retry
             .raw_text
             .or(first.raw_text)
@@ -403,23 +458,29 @@ pub fn is_daily_quota_error(err: &ConnectorError) -> bool {
 
 fn record_error_on_breaker(
     breaker: &CircuitBreaker,
+    quota: &QuotaTracker,
     provider: Provider,
     model: &str,
     err: &ConnectorError,
     default_cooldown: Duration,
 ) {
     match err {
-        ConnectorError::ModelUnavailable { .. } => {
+        ConnectorError::ModelUnavailable { message, .. } => {
+            let no_tools = message.to_lowercase().contains("tool calling");
+            quota.record_unusable(provider, model, no_tools, message);
             breaker.disable_permanently(provider, model);
         }
         ConnectorError::MalformedToolCall { .. } => {
-            // Retryable hallucination: do not poison or disable the model.
+            // Retryable hallucination: decrement tool reliability score without hard-disabling.
+            quota.record_tool_failure(provider, model);
         }
-        _ if is_daily_quota_error(err) => {
+        ConnectorError::RateLimited { message, .. } if is_daily_quota_error(err) => {
+            quota.record_daily_exhausted(provider, model, DAILY_QUOTA_COOLDOWN, message);
             breaker.trip_long(provider, model, DAILY_QUOTA_COOLDOWN);
         }
         _ => {
             if let Some(cd) = cooldown_for_error(err, default_cooldown) {
+                quota.record_cooldown(provider, model, cd);
                 breaker.trip(provider, model, cd);
             }
         }
@@ -714,8 +775,10 @@ impl MultiProviderPlanner {
         list
     }
 
-    /// Build the ordered candidate list across all configured providers (separate text vs. vision routing).
-    fn build_candidates(&self, has_image: bool) -> Vec<Candidate> {
+    /// Build the ordered candidate list across all configured providers using live quota
+    /// headroom, dense-turn TPM awareness, reliability/speed scoring, cross-provider interleaving,
+    /// and strict vision-first separation.
+    fn build_candidates(&self, has_image: bool, est_prompt_tokens: usize) -> Vec<Candidate> {
         let mut targets = self.all_targets();
         if !has_image && self.prefer_fastest_text {
             // Text-only turns: move fast Groq to the front while preserving relative order of others.
@@ -729,38 +792,79 @@ impl MultiProviderPlanner {
         let mut seen = HashSet::new();
 
         if !has_image {
+            let mut all = Vec::new();
             for t in targets {
                 for c in expand_provider_text_candidates(t) {
-                    push_unique(&mut out, &mut seen, c);
+                    push_unique(&mut all, &mut seen, c);
                 }
             }
-            return out;
+            if !self.prefer_fastest_text {
+                return all;
+            }
+            // Score dynamically (reliability * speed * headroom * dense-turn TPM fit) and
+            // interleave across providers so failover always jumps providers first.
+            let mut scored: Vec<(f64, usize, Candidate)> = all
+                .into_iter()
+                .enumerate()
+                .map(|(idx, c)| {
+                    let s = self.connector.quota.score_candidate(
+                        c.provider,
+                        &c.model,
+                        est_prompt_tokens,
+                        false,
+                        self.prefer_fastest_text,
+                    );
+                    (s, idx, c)
+                })
+                .collect();
+            scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            let sorted: Vec<Candidate> = scored.into_iter().map(|(_, _, c)| c).collect();
+            return interleave_by_provider(sorted, |c| c.provider);
         }
 
-        // Vision turn: ALL vision-capable candidates first, then text-only fallbacks.
+        // Vision turn: ALL verified healthy vision-capable candidates first, then text-only fallbacks.
+        let mut vision = Vec::new();
         let mut text_fallbacks = Vec::new();
         for t in targets {
             let (vis, txt) = expand_provider_vision_candidates(t);
             for c in vis {
-                push_unique(&mut out, &mut seen, c);
+                push_unique(&mut vision, &mut seen, c);
             }
-            text_fallbacks.extend(txt);
+            for c in txt {
+                push_unique(&mut text_fallbacks, &mut seen, c);
+            }
         }
-        for c in text_fallbacks {
-            push_unique(&mut out, &mut seen, c);
-        }
+        let mut scored_vis: Vec<(f64, usize, Candidate)> = vision
+            .into_iter()
+            .enumerate()
+            .map(|(idx, c)| {
+                let s = self.connector.quota.score_candidate(
+                    c.provider,
+                    &c.model,
+                    est_prompt_tokens,
+                    true,
+                    false,
+                );
+                (s, idx, c)
+            })
+            .collect();
+        scored_vis.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let sorted_vis: Vec<Candidate> = scored_vis.into_iter().map(|(_, _, c)| c).collect();
+        out.extend(interleave_by_provider(sorted_vis, |c| c.provider));
+        out.extend(text_fallbacks);
         out
     }
 }
 
 impl Planner for MultiProviderPlanner {
     fn outline(&mut self, goal: &str, screen: &Snapshot) -> Vec<String> {
-        let candidates = self.build_candidates(false);
+        let candidates = self.build_candidates(false, 600);
         for cand in candidates {
             if self.connector.breaker.is_open(cand.provider, &cand.model) {
                 continue;
             }
             let target = ProviderTarget::new(cand.provider, cand.model.clone(), cand.api_key);
+            let start = Instant::now();
             match self
                 .runtime
                 .block_on(self.connector.plan_outline(&target, goal, screen))
@@ -769,11 +873,19 @@ impl Planner for MultiProviderPlanner {
                     self.connector
                         .breaker
                         .record_success(cand.provider, &cand.model);
+                    self.connector.quota.record_success(
+                        cand.provider,
+                        &cand.model,
+                        start.elapsed().as_millis() as u64,
+                        false,
+                        None,
+                    );
                     return lines;
                 }
                 Err(err) if is_failover_error(&err) => {
                     record_error_on_breaker(
                         &self.connector.breaker,
+                        &self.connector.quota,
                         cand.provider,
                         &cand.model,
                         &err,
@@ -788,7 +900,9 @@ impl Planner for MultiProviderPlanner {
 
     fn next_action(&mut self, turn: &Turn<'_>) -> Result<Action, String> {
         let has_image = turn.image.is_some();
-        let candidates = self.build_candidates(has_image);
+        let preview = format_user_message(turn, max_user_message_chars(has_image));
+        let est_prompt_tokens = estimate_tokens(&preview) + SCHEMA_AND_SYSTEM_OVERHEAD_TOKENS;
+        let candidates = self.build_candidates(has_image, est_prompt_tokens);
         let mut log_parts = Vec::with_capacity(candidates.len() + 2);
         let mut last_err: Option<ConnectorError> = None;
         let mut shortest_retry: Option<(Duration, Candidate)> = None;
@@ -796,7 +910,7 @@ impl Planner for MultiProviderPlanner {
         let mut all_transient_or_rate = true;
         let mut attempted_any = false;
 
-        // Pre-filter healthy candidates; record skipped disabled/cooling-down entries with 0 ms overhead.
+        // Pre-filter healthy candidates using both CircuitBreaker AND pre-emptive QuotaTracker headroom.
         let mut healthy = Vec::with_capacity(candidates.len());
         let mut shortest_cooling: Option<(Duration, Candidate)> = None;
         for cand in candidates {
@@ -825,8 +939,49 @@ impl Planner for MultiProviderPlanner {
                 {
                     shortest_cooling = Some((rem, cand));
                 }
-            } else {
-                healthy.push(cand);
+                continue;
+            }
+            match self
+                .connector
+                .quota
+                .check_headroom(cand.provider, &cand.model, est_prompt_tokens)
+            {
+                HeadroomVerdict::Unavailable(reason) => {
+                    log_parts.push(format!(
+                        "{}/{} skipped({reason})",
+                        cand.provider.as_str(),
+                        cand.model
+                    ));
+                }
+                HeadroomVerdict::Cooldown(rem) => {
+                    log_parts.push(format!(
+                        "{}/{} skipped(cd {}s)",
+                        cand.provider.as_str(),
+                        cand.model,
+                        rem.as_secs().max(1)
+                    ));
+                    if shortest_cooling
+                        .as_ref()
+                        .is_none_or(|(best, _)| rem < *best)
+                    {
+                        shortest_cooling = Some((rem, cand));
+                    }
+                }
+                HeadroomVerdict::SkipQuota(wait) => {
+                    log_parts.push(format!(
+                        "{}/{} skipped(quota {}s)",
+                        cand.provider.as_str(),
+                        cand.model,
+                        wait.as_secs().max(1)
+                    ));
+                    if shortest_cooling
+                        .as_ref()
+                        .is_none_or(|(best, _)| wait < *best)
+                    {
+                        shortest_cooling = Some((wait, cand));
+                    }
+                }
+                HeadroomVerdict::Ok { .. } => healthy.push(cand),
             }
         }
 
@@ -834,7 +989,13 @@ impl Planner for MultiProviderPlanner {
         for (idx, cand) in healthy.into_iter().enumerate() {
             attempted_any = true;
             let has_more_backups = idx + 1 < total_healthy;
-            let timeout = if has_more_backups {
+            let timeout = if has_image {
+                if has_more_backups {
+                    self.primary_timeout.min(PRIMARY_TIMEOUT_WITH_BACKUP)
+                } else {
+                    self.backup_timeout.min(VISION_FINAL_TIMEOUT)
+                }
+            } else if has_more_backups {
                 self.primary_timeout
             } else {
                 self.backup_timeout
@@ -859,6 +1020,13 @@ impl Planner for MultiProviderPlanner {
                     self.connector
                         .breaker
                         .record_success(cand.provider, &cand.model);
+                    self.connector.quota.record_success(
+                        cand.provider,
+                        &cand.model,
+                        elapsed_ms,
+                        true,
+                        Some(cand.supports_vision),
+                    );
                     let mode_tag = if has_image && !allow_vision {
                         " ok(text-only)"
                     } else {
@@ -883,6 +1051,7 @@ impl Planner for MultiProviderPlanner {
                     ));
                     record_error_on_breaker(
                         &self.connector.breaker,
+                        &self.connector.quota,
                         cand.provider,
                         &cand.model,
                         &err,
@@ -956,6 +1125,11 @@ impl Planner for MultiProviderPlanner {
                     log_parts.push("retry_malformed".into());
                 }
                 let allow_vision = has_image && cand.supports_vision;
+                let timeout = if has_image {
+                    self.backup_timeout.min(VISION_FINAL_TIMEOUT)
+                } else {
+                    self.backup_timeout
+                };
                 let start = Instant::now();
                 let res = self
                     .runtime
@@ -965,7 +1139,7 @@ impl Planner for MultiProviderPlanner {
                         &cand.api_key,
                         turn,
                         allow_vision,
-                        self.backup_timeout,
+                        timeout,
                     ));
                 let elapsed_ms = start.elapsed().as_millis() as u64;
                 match res {
@@ -973,6 +1147,13 @@ impl Planner for MultiProviderPlanner {
                         self.connector
                             .breaker
                             .record_success(cand.provider, &cand.model);
+                        self.connector.quota.record_success(
+                            cand.provider,
+                            &cand.model,
+                            elapsed_ms,
+                            true,
+                            Some(cand.supports_vision),
+                        );
                         log_parts.push(format!(
                             "{}/{} ok {elapsed_ms}ms",
                             cand.provider.as_str(),
@@ -992,6 +1173,7 @@ impl Planner for MultiProviderPlanner {
                         ));
                         record_error_on_breaker(
                             &self.connector.breaker,
+                            &self.connector.quota,
                             cand.provider,
                             &cand.model,
                             &err,

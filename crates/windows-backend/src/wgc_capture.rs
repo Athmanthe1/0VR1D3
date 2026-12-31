@@ -1,13 +1,18 @@
-//! Single-window screenshot capture via Windows Graphics Capture (Spec M6, Windows only).
+//! Single-window screenshot capture via Windows Graphics Capture with `PrintWindow`
+//! fallback (Spec M6, Windows only).
 //!
 //! Captures ONLY the target HWND via `IGraphicsCaptureItemInterop::CreateForWindow`
-//! (never the full desktop, and 0VR1D3's own windows are excluded via `WDA_EXCLUDEFROMCAPTURE`),
-//! copies the frame through a D3D11 staging texture, downscales proportionally to at most
-//! 1280 px wide, and encodes a pure-Rust PNG alongside exact `CaptureMeta` for `click_point`.
+//! (never the full desktop, and 0VR1D3's own windows are excluded via `WDA_EXCLUDEFROMCAPTURE`).
+//! Because Windows 11 24H2+ throttles WGC frames on idle/static windows:
+//! - At 1.2s without a frame, sends a harmless `RedrawWindow` nudge (no focus change, no input).
+//! - At 2.5s (or on any WGC error), drops the session/frame pool cleanly so no yellow border
+//!   leaks and falls back to `PrintWindow(hwnd, hdc, PW_RENDERFULLCONTENT)`.
+//! - Hard outer timeout guarantees `capture_window_png` never hangs past 3 seconds.
 
 use crate::input_math::{downscale_bgra_to_rgba, encode_rgba_png, CaptureMeta};
 use crate::uia_worker::get_window_rect;
 use std::ffi::c_void;
+use std::mem::size_of;
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -29,15 +34,164 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{IDXGIAdapter, IDXGIDevice};
+use windows::Win32::Graphics::Gdi::{
+    CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits,
+    RedrawWindow, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
+    HBITMAP, HDC, HGDIOBJ, RDW_INVALIDATE, RDW_UPDATENOW,
+};
+use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
 use windows::Win32::System::WinRT::Direct3D11::{
     CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
 };
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
-use windows::Win32::UI::WindowsAndMessaging::IsWindow;
+use windows::Win32::UI::WindowsAndMessaging::{IsWindow, PW_RENDERFULLCONTENT};
 
+const WGC_NUDGE_TIMEOUT: Duration = Duration::from_millis(1_200);
 const CAPTURE_FRAME_TIMEOUT: Duration = Duration::from_millis(2_500);
-const CAPTURE_THREAD_TIMEOUT: Duration = Duration::from_secs(4);
+const CAPTURE_THREAD_TIMEOUT: Duration = Duration::from_millis(2_650);
+
+struct ScreenDcGuard(HDC);
+impl Drop for ScreenDcGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = ReleaseDC(None, self.0);
+            }
+        }
+    }
+}
+
+struct MemDcGuard(HDC);
+impl Drop for MemDcGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = DeleteDC(self.0);
+            }
+        }
+    }
+}
+
+struct BitmapGuard {
+    dc: HDC,
+    prev: HGDIOBJ,
+    bmp: HBITMAP,
+}
+impl Drop for BitmapGuard {
+    fn drop(&mut self) {
+        if !self.dc.is_invalid() && !self.prev.is_invalid() {
+            unsafe {
+                let _ = SelectObject(self.dc, self.prev);
+            }
+        }
+        if !self.bmp.is_invalid() {
+            unsafe {
+                let _ = DeleteObject(self.bmp.into());
+            }
+        }
+    }
+}
+
+/// Fallback single-window capture using `PrintWindow(hwnd, hdc, PW_RENDERFULLCONTENT)`.
+/// Captures ONLY `hwnd_raw` and scales to `<= 1280 px` wide PNG with identical `CaptureMeta`.
+fn capture_with_print_window(hwnd_raw: isize) -> Result<(Vec<u8>, CaptureMeta), String> {
+    if hwnd_raw == 0 {
+        return Err("cannot capture null HWND".into());
+    }
+    let hwnd = HWND(hwnd_raw as *mut c_void);
+    if !unsafe { IsWindow(Some(hwnd)).as_bool() } {
+        return Err("target window is no longer open".into());
+    }
+    let window_rect = get_window_rect(hwnd_raw)?;
+    if window_rect.w <= 0 || window_rect.h <= 0 {
+        return Err("target window has empty bounds (is it minimized?)".into());
+    }
+    let w = window_rect.w as u32;
+    let h = window_rect.h as u32;
+
+    let screen_dc = unsafe { GetDC(None) };
+    if screen_dc.is_invalid() {
+        return Err("GetDC(NULL) failed during PrintWindow fallback".into());
+    }
+    let _screen_guard = ScreenDcGuard(screen_dc);
+
+    let mem_dc = unsafe { CreateCompatibleDC(Some(screen_dc)) };
+    if mem_dc.is_invalid() {
+        return Err("CreateCompatibleDC failed during PrintWindow fallback".into());
+    }
+    let _mem_guard = MemDcGuard(mem_dc);
+
+    let bmp = unsafe { CreateCompatibleBitmap(screen_dc, window_rect.w, window_rect.h) };
+    if bmp.is_invalid() {
+        return Err("CreateCompatibleBitmap failed during PrintWindow fallback".into());
+    }
+    let prev = unsafe { SelectObject(mem_dc, bmp.into()) };
+    let _bmp_guard = BitmapGuard {
+        dc: mem_dc,
+        prev,
+        bmp,
+    };
+
+    let printed =
+        unsafe { PrintWindow(hwnd, mem_dc, PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT)) }.as_bool();
+    if !printed {
+        return Err("PrintWindow(PW_RENDERFULLCONTENT) failed".into());
+    }
+
+    let row_pitch = (w as usize)
+        .checked_mul(4)
+        .ok_or_else(|| "PrintWindow row pitch overflow".to_string())?;
+    let total_bytes = row_pitch
+        .checked_mul(h as usize)
+        .ok_or_else(|| "PrintWindow buffer size overflow".to_string())?;
+    let mut bgra = vec![0u8; total_bytes];
+
+    let mut bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: window_rect.w,
+            // Negative height requests top-down BGRA rows matching D3D11 layout.
+            biHeight: -window_rect.h,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            biSizeImage: 0,
+            biXPelsPerMeter: 0,
+            biYPelsPerMeter: 0,
+            biClrUsed: 0,
+            biClrImportant: 0,
+        },
+        bmiColors: [Default::default(); 1],
+    };
+    let copied = unsafe {
+        GetDIBits(
+            mem_dc,
+            bmp,
+            0,
+            h,
+            Some(bgra.as_mut_ptr().cast()),
+            &mut bmi,
+            DIB_RGB_COLORS,
+        )
+    };
+    if copied <= 0 {
+        return Err("GetDIBits failed during PrintWindow fallback".into());
+    }
+
+    let meta = CaptureMeta::from_dimensions(window_rect, w, h)
+        .ok_or_else(|| "failed to compute PrintWindow screenshot metadata".to_string())?;
+    let rgba = downscale_bgra_to_rgba(
+        &bgra,
+        row_pitch,
+        w,
+        h,
+        meta.scaled_width,
+        meta.scaled_height,
+    )?;
+    let png_bytes = encode_rgba_png(&rgba, meta.scaled_width, meta.scaled_height)?;
+    Ok((png_bytes, meta))
+}
 
 struct WinRtGuard(bool);
 impl Drop for WinRtGuard {
@@ -175,7 +329,10 @@ fn capture_on_mta_thread(hwnd_raw: isize) -> Result<(Vec<u8>, CaptureMeta), Stri
         .map_err(|e| format!("StartCapture failed: {e}"))?;
     let session_guard = SessionCloseGuard(Some(session));
 
-    let deadline = Instant::now() + CAPTURE_FRAME_TIMEOUT;
+    let start = Instant::now();
+    let nudge_at = start + WGC_NUDGE_TIMEOUT;
+    let deadline = start + CAPTURE_FRAME_TIMEOUT;
+    let mut nudged = false;
     let frame = loop {
         if let Ok(f) = frame_pool.TryGetNextFrame() {
             break f;
@@ -183,7 +340,15 @@ fn capture_on_mta_thread(hwnd_raw: isize) -> Result<(Vec<u8>, CaptureMeta), Stri
         if !unsafe { IsWindow(Some(hwnd)).as_bool() } {
             return Err("target window closed during capture".into());
         }
-        if Instant::now() >= deadline {
+        let now = Instant::now();
+        if !nudged && now >= nudge_at {
+            nudged = true;
+            // Harmless repaint nudge for static/idle windows throttled by Win11 24H2+ WGC.
+            unsafe {
+                let _ = RedrawWindow(Some(hwnd), None, None, RDW_INVALIDATE | RDW_UPDATENOW);
+            }
+        }
+        if now >= deadline {
             return Err("timed out waiting for Windows Graphics Capture frame".into());
         }
         thread::sleep(Duration::from_millis(15));
@@ -276,21 +441,30 @@ fn capture_on_mta_thread(hwnd_raw: isize) -> Result<(Vec<u8>, CaptureMeta), Stri
     Ok((png_bytes, meta))
 }
 
-/// Capture a single target window via Windows Graphics Capture on a dedicated WinRT MTA thread.
+/// Capture a single target window via Windows Graphics Capture on a dedicated WinRT MTA thread,
+/// falling back cleanly to `PrintWindow(PW_RENDERFULLCONTENT)` within 3 seconds if WGC stalls
+/// or fails (e.g., idle/static Windows 11 24H2+ windows).
 pub fn capture_window_png(hwnd_raw: isize) -> Result<(Vec<u8>, CaptureMeta), String> {
     let (tx, rx) = mpsc::sync_channel(1);
-    thread::Builder::new()
+    let spawned = thread::Builder::new()
         .name("ovr1d3-wgc".into())
         .spawn(move || {
             let _ = tx.send(capture_on_mta_thread(hwnd_raw));
-        })
-        .map_err(|e| format!("failed to spawn WGC thread: {e}"))?;
+        });
 
-    match rx.recv_timeout(CAPTURE_THREAD_TIMEOUT) {
-        Ok(res) => res,
-        Err(mpsc::RecvTimeoutError::Timeout) => Err("Windows Graphics Capture timed out".into()),
-        Err(mpsc::RecvTimeoutError::Disconnected) => {
-            Err("WGC capture thread terminated unexpectedly".into())
-        }
-    }
+    let wgc_err = match spawned {
+        Ok(_) => match rx.recv_timeout(CAPTURE_THREAD_TIMEOUT) {
+            Ok(Ok(ok)) => return Ok(ok),
+            Ok(Err(err)) => err,
+            Err(mpsc::RecvTimeoutError::Timeout) => "Windows Graphics Capture timed out".into(),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                "WGC capture thread terminated unexpectedly".into()
+            }
+        },
+        Err(e) => format!("failed to spawn WGC thread: {e}"),
+    };
+
+    eprintln!("[0VR1D3] WGC fallback -> PrintWindow: {wgc_err}");
+    capture_with_print_window(hwnd_raw)
+        .map_err(|pw_err| format!("{wgc_err}; PrintWindow: {pw_err}"))
 }

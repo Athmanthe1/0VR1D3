@@ -14,19 +14,99 @@
 
 #[cfg(windows)]
 mod bench {
-    use exec_core::engine::{self, Human, StepMetrics, TaskResult};
+    use exec_core::engine::{self, Backend, Human, Planner, StepMetrics, TaskResult, Turn};
     use exec_core::policy::Config as PolicyConfig;
-    use exec_core::types::Mode;
+    use exec_core::types::{Action, Mode, Outcome, Snapshot};
     use planner::{
-        ApiKey, Connector, ConnectorError, MultiProviderPlanner, Provider, ProviderTarget,
+        suggest_best_models, targets_from_suggestion, ApiKey, Connector, MultiProviderPlanner,
+        Provider,
     };
+    use std::collections::HashMap;
     use std::env;
     use std::io::{self, BufRead, Write};
+    use std::sync::atomic::AtomicBool;
     use std::time::{Duration, Instant};
     use windows_backend::{
         default_store, enable_per_monitor_dpi_aware, flush_stdin_buffer, global_safety,
         list_desktop_windows, start_input_hooks, wait_until_start_keys_released, WindowsBackend,
     };
+
+    /// Diagnostic wrapper flushing stdout/stderr immediately around every `observe()` and `perform()`
+    /// call so no step can ever appear silently frozen in logs.
+    struct TracingBackend(WindowsBackend);
+    impl Backend for TracingBackend {
+        fn observe(&mut self) -> Result<Snapshot, String> {
+            let start = Instant::now();
+            let res = self.0.observe();
+            let ms = start.elapsed().as_millis();
+            match &res {
+                Ok(s) => eprintln!(
+                    "      [observe] ok {ms}ms app={} elements={}",
+                    s.app,
+                    s.elements.len()
+                ),
+                Err(e) => eprintln!("      [observe] err {ms}ms: {e}"),
+            }
+            let _ = io::stderr().flush();
+            res
+        }
+
+        fn perform(
+            &mut self,
+            a: &Action,
+            s: &Snapshot,
+            mode: Mode,
+            cancel: &AtomicBool,
+        ) -> Outcome {
+            let desc = engine::describe(a, s);
+            println!("    [perform:start] {desc}");
+            let _ = io::stdout().flush();
+            let start = Instant::now();
+            let out = self.0.perform(a, s, mode, cancel);
+            let ms = start.elapsed().as_millis();
+            let tag = match &out {
+                Outcome::Done(note) => format!("Done({note})"),
+                Outcome::NoChange => "NoChange".into(),
+                Outcome::Failed(e) => format!("Failed({e})"),
+                Outcome::Unknown(e) => format!("Unknown({e})"),
+                Outcome::Image(bytes) => format!("Image({} bytes)", bytes.len()),
+            };
+            println!("    [perform:end]   {ms}ms -> {tag}");
+            let _ = io::stdout().flush();
+            out
+        }
+    }
+
+    /// Diagnostic wrapper logging LLM attempt start/end with immediate flush.
+    struct TracingPlanner(MultiProviderPlanner);
+    impl Planner for TracingPlanner {
+        fn outline(&mut self, goal: &str, screen: &Snapshot) -> Vec<String> {
+            self.0.outline(goal, screen)
+        }
+
+        fn next_action(&mut self, turn: &Turn) -> Result<Action, String> {
+            println!(
+                "    [llm:start] app={} elements={} image={}",
+                turn.screen.app,
+                turn.screen.elements.len(),
+                turn.image.is_some()
+            );
+            let _ = io::stdout().flush();
+            let start = Instant::now();
+            let res = self.0.next_action(turn);
+            let ms = start.elapsed().as_millis();
+            match &res {
+                Ok(a) => println!("    [llm:end]   {ms}ms -> {a:?}"),
+                Err(e) => println!("    [llm:end]   {ms}ms ERR: {e}"),
+            }
+            let _ = io::stdout().flush();
+            res
+        }
+
+        fn last_attempt_summary(&self) -> Option<String> {
+            self.0.last_attempt_summary()
+        }
+    }
 
     struct BenchTask {
         id: usize,
@@ -169,6 +249,7 @@ mod bench {
 
         fn notify(&mut self, line: &str) {
             println!("    -> {line}");
+            let _ = io::stdout().flush();
         }
 
         fn wait_while_paused(&mut self) {
@@ -180,6 +261,7 @@ mod bench {
             println!(
                 "  [PAUSED] Physical input detected ({reason}). Press Enter to resume (or Esc x2 to stop)..."
             );
+            let _ = io::stdout().flush();
             let mut buf = String::new();
             let _ = io::stdin().lock().read_line(&mut buf);
             if !global_safety().is_cancelled() {
@@ -199,6 +281,7 @@ mod bench {
                 "    [step {}] obs={}ms llm={}ms ({detail})",
                 m.step, m.observe_ms, m.llm_ms
             );
+            let _ = io::stdout().flush();
         }
     }
 
@@ -243,117 +326,6 @@ mod bench {
             }
             _ => None,
         }
-    }
-
-    fn discover_target(
-        connector: &Connector,
-        rt: &tokio::runtime::Runtime,
-        provider: Provider,
-        api_key: ApiKey,
-    ) -> Option<ProviderTarget> {
-        let models = match rt.block_on(connector.list_models(provider, &api_key)) {
-            Ok(m) if !m.is_empty() => m,
-            Ok(_) => {
-                eprintln!("  {}: no usable models returned", provider.display_name());
-                return None;
-            }
-            Err(e) => {
-                eprintln!("  {}: list_models failed: {e}", provider.display_name());
-                return None;
-            }
-        };
-
-        let vision_model = models
-            .iter()
-            .find(|m| m.supports_vision)
-            .map(|m| m.id.clone());
-
-        println!(
-            "  {}: {} live models discovered (vision: {})",
-            provider.display_name(),
-            models.len(),
-            vision_model.as_deref().unwrap_or("none")
-        );
-
-        let mut selected_planner: Option<planner::ModelInfo> = None;
-        for candidate in models.iter().take(15) {
-            if connector
-                .circuit_breaker()
-                .is_permanently_disabled(provider, &candidate.id)
-            {
-                eprintln!("  skipping {}: already marked unavailable", candidate.id);
-                continue;
-            }
-            let probe = rt.block_on(connector.chat_once(
-                provider,
-                &candidate.id,
-                &api_key,
-                "Reply with OK",
-            ));
-            match probe {
-                Ok(_) => {
-                    println!(
-                        "  {} probe ok: {} (vision={})",
-                        provider.display_name(),
-                        candidate.id,
-                        candidate.supports_vision
-                    );
-                    if selected_planner.is_none() {
-                        selected_planner = Some(candidate.clone());
-                    }
-                    // For Gemini, keep probing up to 15 models so multiple healthy free-tier
-                    // flash models are confirmed active? Return on first healthy model for
-                    // Groq/NIM to save probe latency; for Gemini stop once we have 1 healthy
-                    // primary and keep all remaining non-disabled models in fallback_models.
-                    break;
-                }
-                Err(ConnectorError::ModelUnavailable { message, .. }) => {
-                    connector
-                        .circuit_breaker()
-                        .disable_permanently(provider, &candidate.id);
-                    eprintln!("  skipping {}: unavailable ({message})", candidate.id);
-                }
-                Err(ref err @ ConnectorError::RateLimited { ref message, .. }) => {
-                    if planner::connector::is_daily_quota_error(err) {
-                        connector.circuit_breaker().trip_long(
-                            provider,
-                            &candidate.id,
-                            planner::connector::DAILY_QUOTA_COOLDOWN,
-                        );
-                        eprintln!("  skipping {}: daily quota ({message})", candidate.id);
-                    } else {
-                        eprintln!("  skipping {}: rate limited ({message})", candidate.id);
-                    }
-                }
-                Err(ConnectorError::Network(msg)) => {
-                    eprintln!("  skipping {}: network ({msg})", candidate.id);
-                }
-                Err(e) => {
-                    eprintln!("  skipping {}: {e}", candidate.id);
-                }
-            }
-        }
-        let chosen = selected_planner?;
-        println!(
-            "  {} selected planner={} vision={}",
-            provider.display_name(),
-            chosen.id,
-            vision_model.as_deref().unwrap_or(&chosen.id)
-        );
-        let healthy_fallbacks: Vec<planner::ModelInfo> = models
-            .into_iter()
-            .filter(|m| {
-                !connector
-                    .circuit_breaker()
-                    .is_permanently_disabled(provider, &m.id)
-            })
-            .collect();
-        Some(
-            ProviderTarget::new(provider, chosen.id, api_key)
-                .with_supports_vision(chosen.supports_vision)
-                .with_vision_model(vision_model)
-                .with_fallback_models(healthy_fallbacks),
-        )
     }
 
     fn parse_args() -> (Option<usize>, Option<Provider>) {
@@ -478,15 +450,45 @@ mod bench {
             _ => [Provider::Gemini, Provider::Groq, Provider::NvidiaNim],
         };
 
-        let mut targets = Vec::new();
+        let mut configured = Vec::new();
+        let mut key_map = HashMap::new();
         for p in order {
             if let Some(key) = load_key(p) {
-                if let Some(t) = discover_target(&connector, &rt, p, key) {
-                    targets.push(t);
-                }
+                key_map.insert(p, key.clone());
+                configured.push((p, key));
             }
         }
+        if configured.is_empty() {
+            eprintln!("ERROR: no Gemini, Groq, or NVIDIA NIM API key available.");
+            eprintln!("Set GEMINI_API_KEY / GROQ_API_KEY / NVIDIA_API_KEY or save them in 0VR1D3 Settings.");
+            std::process::exit(1);
+        }
+
+        println!("  Running Smart Model Suggester across configured providers...");
+        let _ = io::stdout().flush();
+        let suggestion = rt.block_on(suggest_best_models(&connector, &configured, true));
         drop(rt);
+
+        println!("  Suggester: {}", suggestion.reason);
+        for ps in &suggestion.providers {
+            if let Some(ref err) = ps.error {
+                eprintln!("    {}: error ({err})", ps.provider.display_name());
+            } else {
+                println!(
+                    "    {}: {} live, {} healthy, {} skipped",
+                    ps.provider.display_name(),
+                    ps.live_models,
+                    ps.healthy_models,
+                    ps.skipped_models
+                );
+            }
+        }
+        let _ = io::stdout().flush();
+
+        let mut targets = targets_from_suggestion(&suggestion, &key_map);
+        if let Some(pref) = preferred_provider {
+            targets.sort_by_key(|t| if t.provider == pref { 0 } else { 1 });
+        }
 
         if targets.is_empty() {
             eprintln!("ERROR: no working Gemini, Groq, or NVIDIA NIM API key/model available.");
@@ -549,9 +551,12 @@ mod bench {
             let mut planner =
                 match MultiProviderPlanner::new(connector.clone(), primary.clone(), backup.clone())
                 {
-                    Ok(p) => p
-                        .with_extra_backups(extra_backups.clone())
-                        .with_cancel_check(std::sync::Arc::new(|| global_safety().is_cancelled())),
+                    Ok(p) => TracingPlanner(
+                        p.with_extra_backups(extra_backups.clone())
+                            .with_cancel_check(std::sync::Arc::new(|| {
+                                global_safety().is_cancelled()
+                            })),
+                    ),
                     Err(e) => {
                         results.push(BenchResult {
                             id: task.id,
@@ -573,21 +578,23 @@ mod bench {
                     }
                 };
 
-            let mut backend = WindowsBackend::new();
+            let mut inner_backend = WindowsBackend::new();
             if let Some(pre) = task.pre_target {
                 if let Some(hwnd) = find_pre_target_hwnd(pre) {
                     println!("  Pre-target locked: {pre} (HWND={hwnd:#x})");
-                    backend.set_target_hwnd(hwnd);
+                    inner_backend.set_target_hwnd(hwnd);
                 }
             } else if task.id == 4 {
                 if let Some(hwnd) = ensure_dry_run_target_hwnd(&cfg) {
                     println!("  Pre-target locked for DryRun: HWND={hwnd:#x}");
-                    backend.set_target_hwnd(hwnd);
+                    inner_backend.set_target_hwnd(hwnd);
                 }
             }
+            let mut backend = TracingBackend(inner_backend);
 
             let mut human = BenchHuman::new();
             let start = Instant::now();
+            let _ = io::stdout().flush();
             let outcome = engine::run(
                 task.goal,
                 task.mode,
@@ -598,7 +605,7 @@ mod bench {
                 global_safety().cancel_flag(),
             );
             let total_ms = start.elapsed().as_millis() as u64;
-            backend.hide_overlay();
+            backend.0.hide_overlay();
             global_safety().finish_task();
 
             let (passed, detail) = match outcome {

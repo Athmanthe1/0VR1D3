@@ -22,8 +22,37 @@ export interface AppConfigSnapshot {
   planner_models: Partial<Record<Provider, string>>;
   vision_models: Partial<Record<Provider, string>>;
   prefer_fastest_text?: boolean;
+  smart_auto?: boolean;
   key_status: Partial<Record<Provider, boolean>>;
   secret_backend: string;
+}
+
+/** One recommended model slot returned by `suggest_best_models`. */
+export interface RecommendedModel {
+  provider: Provider;
+  model: string;
+  supports_vision: boolean;
+  latency_ms: number | null;
+  headroom_badge: string;
+}
+
+/** Per-provider health summary from `suggest_best_models`. */
+export interface ProviderSuggestionSummary {
+  provider: Provider;
+  live_models: number;
+  healthy_models: number;
+  skipped_models: number;
+  error: string | null;
+}
+
+/** Structured recommendation returned by `suggest_best_models`. */
+export interface ModelSuggestion {
+  primary: RecommendedModel | null;
+  backup_chain: RecommendedModel[];
+  vision_model: RecommendedModel | null;
+  reason: string;
+  providers: ProviderSuggestionSummary[];
+  healthy_catalog: Partial<Record<Provider, ModelInfo[]>>;
 }
 
 /** Per-step latency telemetry emitted after planning each turn. */
@@ -136,6 +165,11 @@ export const ipc = {
     }),
   setPreferFastestText: (prefer: boolean) =>
     invoke<void>("set_prefer_fastest_text", { prefer }),
+  setSmartAuto: (enabled: boolean) =>
+    invoke<void>("set_smart_auto", { enabled }),
+  suggestBestModels: () => invoke<ModelSuggestion>("suggest_best_models"),
+  applyModelSuggestion: (suggestion: ModelSuggestion) =>
+    invoke<void>("apply_model_suggestion", { suggestion }),
 
   saveApiKey: (provider: Provider, key: string) =>
     invoke<void>("save_api_key", { provider, key }),

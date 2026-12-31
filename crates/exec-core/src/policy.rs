@@ -146,6 +146,23 @@ pub fn mode_allows(mode: Mode, a: &Action) -> bool {
     }
 }
 
+/// Normalize common key aliases inside a chord (e.g. `"Esc"` -> `"escape"`, `"Ctrl+Return"` -> `"ctrl+enter"`).
+pub fn normalize_key_chord(keys: &str) -> String {
+    keys.to_lowercase()
+        .replace(' ', "")
+        .split('+')
+        .map(|part| match part {
+            "esc" => "escape",
+            "return" => "enter",
+            "pgup" => "pageup",
+            "pgdn" => "pagedown",
+            "del" => "delete",
+            other => other,
+        })
+        .collect::<Vec<_>>()
+        .join("+")
+}
+
 /// The model cannot mark anything as safe. Only this function decides.
 pub fn check(a: &Action, s: &Snapshot, c: &Config) -> Verdict {
     use Action::*;
@@ -226,7 +243,7 @@ pub fn check(a: &Action, s: &Snapshot, c: &Config) -> Verdict {
             }
         }
         PressKeys { keys } => {
-            let k = keys.to_lowercase().replace(' ', "");
+            let k = normalize_key_chord(keys);
             if k.split('+').any(|p| p == "win") {
                 Block("Windows key shortcuts are blocked")
             } else if FREE_KEYS.contains(&k.as_str())

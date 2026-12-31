@@ -477,3 +477,34 @@ M7 v2 reached `6/10` (`1.6s–8.5s` per task). Fixed the remaining quota, Groq H
   - New tests (7): `nvidia_nim_model_filtering_vision_flagging_and_404_403_model_unavailable`, `groq_allam_exclusion_tool_unsupported_disable_and_malformed_tool_failover`, `short_all_target_cooldown_waits_and_daily_quota_sidelines_long`, `dry_run_excludes_ask_user_and_prompt_overhead_stays_compact` (`planner`), `priority_tiered_selection_preserves_dialog_after_200_inbox_rows`, `viewport_clipping_drops_offscreen_and_tiny_elements` (`windows-backend/model.rs`), and `post_launch_grace_window_is_1000ms_and_reanchors_while_clicks_and_esc_stay_instant` (`windows-backend/safety_state.rs`).
 - `npx tsc --noEmit`: **PASS** (`No errors found`)
 - `npm run build`: **PASS** (`vite v8.4.6` built in `225ms`; `dist/assets/index-DMkT3ulm.js 369.07 kB`)
+
+### Step 7 Round-4 Fixes (Gmail Approval Loop, WGC Hang, Calculator/Groq/Settings & Smart Model Suggester)
+Fixed all 5 bugs surfaced by real Gmail + M7 v3 testing and added a zero-hard-coded-IDs quota-aware **Smart Model Suggester & Router**:
+1. **Fix 1 — Gmail Approval -> Pause infinite loop (`src-tauri`, `crates/windows-backend`):**
+   - Added `SafetyState::set_drive_active(bool)` and `SafetyState::resume_for_handoff` / `resume_for_handoff_with_cursor` (`HANDOFF_MOUSE_GRACE_MS = 400`).
+   - Added `wait_release_for_handoff()` (`VK_LBUTTON`, `VK_RBUTTON`, `VK_MBUTTON`, and modifiers, max 500 ms) in `input_drive.rs` / `backend.rs`.
+   - Wrapped `WindowsBackend` in `TrackingBackend` inside `src-tauri/src/lib.rs` so `TauriHuman::approve`, `ask`, and `wait_while_paused` always know the live locked `target_hwnd`.
+   - `approve(...)` and `ask(...)` immediately disarm `set_drive_active(false)` before showing 0VR1D3's UI while keeping physical click recording live for approval verification. After approval/ask/resume: close/hide modal -> wait up to 500 ms for release -> restore foreground focus to locked `target_hwnd` -> re-anchor cursor, clear `paused = false`, start 400 ms grace -> re-arm `drive_active`.
+   - All `exec-core` safety checks (`retarget` and `check_after_reread`) remain untouched.
+2. **Fix 2 — Task 9 `screenshot` freeze (`crates/windows-backend`):**
+   - Added `Win32_Storage_Xps` feature in `crates/windows-backend/Cargo.toml` (all GDI/`PrintWindow`/`RedrawWindow`/`VK_*` signatures verified directly against `windows-0.101.0` source).
+   - Updated `wgc_capture.rs` with a 1.2s `RedrawWindow(RDW_INVALIDATE | RDW_UPDATENOW)` nudge for idle/static Win11 24H2+ windows, clean session/pool/D3D11 drop before 2.5s timeout, hard `< 3s` outer timeout, and `PrintWindow(PW_RENDERFULLCONTENT)` single-window fallback with identical `CaptureMeta` scaling (`<= 1280 px` PNG).
+   - Added `TracingBackend` and `TracingPlanner` in `m7_planner_bench.rs` with immediate stdout/stderr flushing around every step, `observe()`, `perform()`, and LLM call.
+3. **Fix 3 — Calculator loop, `press_keys` misuse, Groq 400s, Settings race & `Esc` alias:**
+   - `crates/windows-backend/src/model.rs` & `uia_worker.rs`: promoted non-empty `text`/`status` readouts (e.g. Calculator `"Display is 1"`) to **Tier 2** alongside interactive controls, added `treeitem` to `is_repetitive_row_role`, and capped repetitive rows **per container** (`container_id`, max 20).
+   - `crates/exec-core/src/policy.rs`: added `normalize_key_chord` mapping `"esc"`→`"escape"`, `"return"`→`"enter"`, `"pgup"`→`"pageup"`, `"pgdn"`→`"pagedown"`, `"del"`→`"delete"` (preserving `Verdict::Ask` on `delete`/`del`).
+   - `crates/planner/src/prompt.rs` & `connector.rs`: tightened `press_keys` description, rejected sentence/overlong `press_keys` payloads in `parse_action` with a single automatic retry reminding the model to use `set_text`, and added `"If a newly opened app has very few controls yet, call wait_for instead of ask_user."` to `SYSTEM_PROMPT`.
+   - `crates/planner/src/providers.rs`: widened HTTP 400 `MalformedToolCall` classification to catch `tool_use_failed`, `Tool choice is required`, `did not call a tool`, `Tool call validation failed`, and `not in request.tools`, demoting reliability and failing over cleanly.
+   - `crates/windows-backend/src/backend.rs`: `perform_open_app` now polls up to 1.5s (every 150 ms, cancel-checked) via `wait_for_window_controls` until at least 3 visible interactive UIA controls mount.
+4. **Fix 4 — Quota-Aware `ModelSuggester` & Smart Router (`crates/planner`, `src-tauri`, `src/`, `m7_planner_bench.rs`):**
+   - Added `crates/planner/src/quota.rs` parsing Groq/OpenAI rate-limit headers (`x-ratelimit-*`, `retry-after`, Go-style durations) on every HTTP response, persisting non-secret `ModelHealth` (`ewma_latency_ms`, `tool_success_ewma`, `daily_exhausted_until_epoch_secs`, `paid_only`, `supports_tools`, `supports_vision`) to `%LOCALAPPDATA%\0VR1D3\model_stats.json` (XDG on Linux), pre-emptively skipping low-headroom/exhausted models before 429, scoring dense (`>= 1,500` est. tokens) turns toward high-TPM providers (Gemini/NVIDIA NIM), interleaving across providers, enforcing `8s` / `15s` max vision timeouts, and exposing `suggest_best_models` + `targets_from_suggestion`.
+   - Wired `set_smart_auto`, `suggest_best_models`, and `apply_model_suggestion` Tauri commands + **Smart Auto (recommended)** toggle and **Suggest Best Models** card with latency/headroom badges & one-click apply in `SettingsWindow.tsx`.
+   - Wired `m7_planner_bench.rs` to use `suggest_best_models` + `targets_from_suggestion` + `MultiProviderPlanner` across Gemini + Groq + NVIDIA NIM.
+
+#### Verification Summary (Linux Host — Fedora 45)
+- `cargo fmt --all -- --check`: **PASS** (exit 0)
+- `cargo clippy --workspace --all-targets -- -D warnings`: **PASS** (`No issues found`)
+- `cargo test --workspace`: **PASS** (`89 passed (9 suites, 0.81s)` — +7 new tests: `exec-core` `press_keys_normalizes_aliases_and_keeps_delete_asking`; `windows-backend` `disarmed_drive_suppresses_pause_while_recording_physical_approval_clicks` & `priority_tier_preserves_calculator_display_readout_above_rows`; `planner` `groq_rate_limit_headers_parsed_and_preemptively_skip_before_429`, `tool_choice_required_400_fails_over_and_demotes_reliability`, `press_keys_rejects_sentences_and_prompts_correction_to_set_text`, `model_suggester_skips_daily_exhausted_helium_and_routes_dense_and_vision`)
+- `npx tsc --noEmit`: **PASS** (`No errors found`)
+- `npm run build`: **PASS** (`vite v8.4.6` built in `215ms`; `dist/assets/index-CW5kRPID.js 373.00 kB`)
+- All new `#[cfg(windows)]` APIs verified directly against `windows-0.101.0` crate source; Windows MSVC CI build and physical Gmail/M7 v4 re-test pending push.

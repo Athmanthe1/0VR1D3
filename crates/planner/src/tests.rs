@@ -29,6 +29,7 @@ struct MockResponse {
     status: u16,
     reason: &'static str,
     retry_after: Option<&'static str>,
+    extra_headers: Vec<(&'static str, &'static str)>,
     body: String,
 }
 
@@ -38,6 +39,21 @@ impl MockResponse {
             status,
             reason,
             retry_after: None,
+            extra_headers: Vec::new(),
+            body: val.to_string(),
+        }
+    }
+    fn json_with_headers(
+        status: u16,
+        reason: &'static str,
+        val: Value,
+        extra_headers: Vec<(&'static str, &'static str)>,
+    ) -> Self {
+        Self {
+            status,
+            reason,
+            retry_after: None,
+            extra_headers,
             body: val.to_string(),
         }
     }
@@ -46,6 +62,7 @@ impl MockResponse {
             status: 429,
             reason: "Too Many Requests",
             retry_after: Some(secs),
+            extra_headers: Vec::new(),
             body: val.to_string(),
         }
     }
@@ -172,6 +189,9 @@ fn write_http_response(stream: &mut TcpStream, resp: &MockResponse) {
     );
     if let Some(ra) = resp.retry_after {
         head.push_str(&format!("Retry-After: {ra}\r\n"));
+    }
+    for (k, v) in &resp.extra_headers {
+        head.push_str(&format!("{k}: {v}\r\n"));
     }
     head.push_str("\r\n");
     let _ = stream.write_all(head.as_bytes());
@@ -2503,4 +2523,376 @@ fn dry_run_excludes_ask_user_and_prompt_overhead_stays_compact() {
         "system + tool schema overhead grew too large: {overhead_tokens} tokens"
     );
     assert!(SYSTEM_PROMPT.contains("inspect SCREEN"));
+}
+
+#[test]
+fn groq_rate_limit_headers_parsed_and_preemptively_skip_before_429() {
+    use crate::quota::{parse_reset_duration, HeadroomVerdict};
+    use std::time::Duration;
+
+    assert_eq!(
+        parse_reset_duration("6.5s"),
+        Some(Duration::from_millis(6500))
+    );
+    assert_eq!(
+        parse_reset_duration("500ms"),
+        Some(Duration::from_millis(500))
+    );
+    assert_eq!(parse_reset_duration("1m2s"), Some(Duration::from_secs(62)));
+
+    // First Groq response returns valid tool call AND reports low remaining tokens (400 < est + 600).
+    let srv_groq = MockServer::start(vec![MockResponse::json_with_headers(
+        200,
+        "OK",
+        json!({
+            "choices": [{
+                "message": {
+                    "tool_calls": [{ "function": { "name": "list_windows", "arguments": "{}" } }]
+                }
+            }]
+        }),
+        vec![
+            ("x-ratelimit-limit-requests", "1000"),
+            ("x-ratelimit-remaining-requests", "999"),
+            ("x-ratelimit-limit-tokens", "8000"),
+            ("x-ratelimit-remaining-tokens", "400"),
+            ("x-ratelimit-reset-tokens", "45s"),
+            ("x-ratelimit-reset-requests", "1m"),
+        ],
+    )]);
+    // Second turn must pre-emptively skip Groq BEFORE sending (0 extra Groq requests) and go straight to Gemini.
+    let srv_gem = MockServer::start(vec![MockResponse::json(
+        200,
+        "OK",
+        json!({
+            "candidates": [{
+                "content": {
+                    "parts": [{ "functionCall": { "name": "screenshot", "args": {} } }]
+                }
+            }]
+        }),
+    )]);
+
+    let conn = connector_for(&[
+        (Provider::Groq, srv_groq.base_url.clone()),
+        (Provider::Gemini, srv_gem.base_url.clone()),
+    ]);
+    let groq = ProviderTarget::new(Provider::Groq, "openai/gpt-oss-120b", ApiKey::new("gsk-1"));
+    let gem = ProviderTarget::new(Provider::Gemini, "gemini-4-hydrogen", ApiKey::new("gem-1"));
+    let mut planner = MultiProviderPlanner::new(conn.clone(), groq, Some(gem)).expect("planner");
+
+    let screen = sample_screen();
+    let turn = Turn {
+        goal: "inspect window",
+        mode: Mode::Drive,
+        outline: &[],
+        log: &[],
+        screen: &screen,
+        image: None,
+    };
+
+    assert_eq!(planner.next_action(&turn).unwrap(), Action::ListWindows);
+    assert!(matches!(
+        conn.quota_tracker()
+            .check_headroom(Provider::Groq, "openai/gpt-oss-120b", 900),
+        HeadroomVerdict::SkipQuota(_)
+    ));
+
+    assert_eq!(planner.next_action(&turn).unwrap(), Action::Screenshot);
+    assert_eq!(srv_groq.take_requests().len(), 1);
+    assert_eq!(srv_gem.take_requests().len(), 1);
+    assert!(planner
+        .last_attempt_summary()
+        .unwrap()
+        .contains("skipped(quota"));
+}
+
+#[test]
+fn tool_choice_required_400_fails_over_and_demotes_reliability() {
+    let srv_groq = MockServer::start(vec![MockResponse::json(
+        400,
+        "Bad Request",
+        json!({
+            "error": {
+                "message": "Tool choice is required, but model did not call a tool",
+                "type": "invalid_request_error",
+                "code": "tool_use_failed"
+            }
+        }),
+    )]);
+    let srv_nim = MockServer::start(vec![MockResponse::json(
+        200,
+        "OK",
+        json!({
+            "choices": [{
+                "message": {
+                    "tool_calls": [{ "function": { "name": "list_windows", "arguments": "{}" } }]
+                }
+            }]
+        }),
+    )]);
+
+    let conn = connector_for(&[
+        (Provider::Groq, srv_groq.base_url.clone()),
+        (Provider::NvidiaNim, srv_nim.base_url.clone()),
+    ]);
+    let groq = ProviderTarget::new(Provider::Groq, "openai/gpt-oss-20b", ApiKey::new("gsk-1"));
+    let nim = ProviderTarget::new(Provider::NvidiaNim, "nvidia/nemotron", ApiKey::new("nv-1"));
+    let mut planner = MultiProviderPlanner::new(conn.clone(), groq, Some(nim)).expect("planner");
+
+    let screen = sample_screen();
+    let turn = Turn {
+        goal: "list windows",
+        mode: Mode::Drive,
+        outline: &[],
+        log: &[],
+        screen: &screen,
+        image: None,
+    };
+
+    let act = planner
+        .next_action(&turn)
+        .expect("should fail over cleanly on tool_use_failed 400");
+    assert_eq!(act, Action::ListWindows);
+    assert!(planner
+        .last_attempt_summary()
+        .unwrap()
+        .contains("malformed_tool"));
+
+    let groq_health = conn
+        .quota_tracker()
+        .health_of(Provider::Groq, "openai/gpt-oss-20b")
+        .expect("reliability recorded");
+    assert!(
+        groq_health.tool_success_ewma < 0.80,
+        "expected demoted reliability score, got {}",
+        groq_health.tool_success_ewma
+    );
+}
+
+#[test]
+fn press_keys_rejects_sentences_and_prompts_correction_to_set_text() {
+    let err = parse_action("press_keys", json!({ "keys": "Hello from 0VR1D3 M7" }))
+        .expect_err("sentence in press_keys must be rejected");
+    assert!(matches!(err, ConnectorError::InvalidArgs(ref m) if m.contains("set_text")));
+
+    let long_err = parse_action(
+        "press_keys",
+        json!({ "keys": "ctrl+shift+alt+super+extremely+long+chord" }),
+    )
+    .expect_err("overly long press_keys must be rejected");
+    assert!(matches!(long_err, ConnectorError::InvalidArgs(_)));
+
+    // Legitimate chords remain valid.
+    assert_eq!(
+        parse_action("press_keys", json!({ "keys": "ctrl+s" })).unwrap(),
+        Action::PressKeys {
+            keys: "ctrl+s".into()
+        }
+    );
+    assert_eq!(
+        parse_action("press_keys", json!({ "keys": "Esc" })).unwrap(),
+        Action::PressKeys { keys: "Esc".into() }
+    );
+
+    // End-to-end single-turn retry: model emits sentence in press_keys, connector reminds once,
+    // model immediately corrects to set_text.
+    let srv_gem = MockServer::start(vec![
+        MockResponse::json(
+            200,
+            "OK",
+            json!({
+                "candidates": [{
+                    "content": {
+                        "parts": [{ "functionCall": { "name": "press_keys", "args": { "keys": "Hello from 0VR1D3 M7" } } }]
+                    }
+                }]
+            }),
+        ),
+        MockResponse::json(
+            200,
+            "OK",
+            json!({
+                "candidates": [{
+                    "content": {
+                        "parts": [{ "functionCall": { "name": "set_text", "args": { "element": 1, "text": "Hello from 0VR1D3 M7" } } }]
+                    }
+                }]
+            }),
+        ),
+    ]);
+    let conn = connector_for(&[(Provider::Gemini, srv_gem.base_url.clone())]);
+    let target = ProviderTarget::new(Provider::Gemini, "gemini-4-hydrogen", ApiKey::new("k"));
+    let screen = sample_screen();
+    let turn = Turn {
+        goal: "type Hello from 0VR1D3 M7",
+        mode: Mode::Drive,
+        outline: &[],
+        log: &[],
+        screen: &screen,
+        image: None,
+    };
+    let action = rt()
+        .block_on(conn.plan_next_action(&target, &turn))
+        .expect("should self-correct to set_text");
+    assert_eq!(
+        action,
+        Action::SetText {
+            element: 1,
+            text: "Hello from 0VR1D3 M7".into()
+        }
+    );
+}
+
+#[test]
+fn model_suggester_skips_daily_exhausted_helium_and_routes_dense_and_vision() {
+    use crate::quota::{suggest_best_models, targets_from_suggestion, DAILY_EXHAUSTION_SECS};
+    use std::time::Duration;
+
+    let srv_gem = MockServer::start(vec![
+        MockResponse::json(
+            200,
+            "OK",
+            json!({
+                "models": [
+                    { "name": "models/gemini-4-helium", "displayName": "Gemini 4 Helium", "supportedGenerationMethods": ["generateContent"] },
+                    { "name": "models/gemini-4-hydrogen", "displayName": "Gemini 4 Hydrogen", "supportedGenerationMethods": ["generateContent"] },
+                    { "name": "models/gemini-3.5-flash-lite", "displayName": "Gemini 3.5 Flash Lite", "supportedGenerationMethods": ["generateContent"] }
+                ]
+            }),
+        ),
+        // Probe for gemini-4-hydrogen
+        MockResponse::json(
+            200,
+            "OK",
+            json!({ "candidates": [{ "content": { "parts": [{ "text": "OK" }] } }] }),
+        ),
+        // Probe for gemini-3.5-flash-lite
+        MockResponse::json(
+            200,
+            "OK",
+            json!({ "candidates": [{ "content": { "parts": [{ "text": "OK" }] } }] }),
+        ),
+    ]);
+    let srv_groq = MockServer::start(vec![
+        MockResponse::json(
+            200,
+            "OK",
+            json!({
+                "data": [
+                    { "id": "openai/gpt-oss-120b", "active": true }
+                ]
+            }),
+        ),
+        MockResponse::json_with_headers(
+            200,
+            "OK",
+            json!({ "choices": [{ "message": { "content": "OK" } }] }),
+            vec![
+                ("x-ratelimit-limit-tokens", "8000"),
+                ("x-ratelimit-remaining-tokens", "7900"),
+            ],
+        ),
+    ]);
+    let srv_nim = MockServer::start(vec![
+        MockResponse::json(
+            200,
+            "OK",
+            json!({
+                "data": [
+                    { "id": "nvidia/llama-3.2-11b-vision-instruct", "active": true }
+                ]
+            }),
+        ),
+        MockResponse::json(
+            200,
+            "OK",
+            json!({ "choices": [{ "message": { "content": "OK" } }] }),
+        ),
+    ]);
+
+    let conn = connector_for(&[
+        (Provider::Gemini, srv_gem.base_url.clone()),
+        (Provider::Groq, srv_groq.base_url.clone()),
+        (Provider::NvidiaNim, srv_nim.base_url.clone()),
+    ]);
+
+    // Pre-mark gemini-4-helium as daily exhausted in telemetry cache (simulating restart!).
+    conn.quota_tracker().record_daily_exhausted(
+        Provider::Gemini,
+        "gemini-4-helium",
+        Duration::from_secs(DAILY_EXHAUSTION_SECS),
+        "requests per day exceeded",
+    );
+
+    let configured = vec![
+        (Provider::Gemini, ApiKey::new("gem-k")),
+        (Provider::Groq, ApiKey::new("groq-k")),
+        (Provider::NvidiaNim, ApiKey::new("nim-k")),
+    ];
+    let suggestion = rt().block_on(suggest_best_models(&conn, &configured, true));
+
+    // Must NEVER pick daily-exhausted gemini-4-helium for primary, backup, OR vision!
+    assert_ne!(
+        suggestion.primary.as_ref().map(|r| r.model.as_str()),
+        Some("gemini-4-helium")
+    );
+    assert_ne!(
+        suggestion.vision_model.as_ref().map(|r| r.model.as_str()),
+        Some("gemini-4-helium")
+    );
+    assert!(suggestion
+        .backup_chain
+        .iter()
+        .all(|b| b.model != "gemini-4-helium"));
+
+    // Vision model must be healthy Gemini multimodal (or NIM VL), never helium.
+    let vis = suggestion
+        .vision_model
+        .as_ref()
+        .expect("vision model picked");
+    assert!(vis.supports_vision);
+    assert!(
+        vis.model == "gemini-4-hydrogen"
+            || vis.model == "gemini-3.5-flash-lite"
+            || vis.model == "nvidia/llama-3.2-11b-vision-instruct"
+    );
+
+    // Slot 0 of targets_from_suggestion must NEVER be gemini-4-helium!
+    let mut key_map = HashMap::new();
+    for (p, k) in configured {
+        key_map.insert(p, k);
+    }
+    let targets = targets_from_suggestion(&suggestion, &key_map);
+    assert!(targets.iter().all(|t| t.model != "gemini-4-helium"));
+    assert!(targets
+        .iter()
+        .all(|t| t.vision_model.as_deref() != Some("gemini-4-helium")));
+
+    // Dense prompt (>= 1500 tokens) must score high-TPM Gemini/NIM ahead of 8K-TPM Groq!
+    let groq_dense = conn.quota_tracker().score_candidate(
+        Provider::Groq,
+        "openai/gpt-oss-120b",
+        2_000,
+        false,
+        true,
+    );
+    let gem_dense = conn.quota_tracker().score_candidate(
+        Provider::Gemini,
+        "gemini-4-hydrogen",
+        2_000,
+        false,
+        true,
+    );
+    let nim_dense = conn.quota_tracker().score_candidate(
+        Provider::NvidiaNim,
+        "nvidia/llama-3.2-11b-vision-instruct",
+        2_000,
+        false,
+        true,
+    );
+    assert!(
+        gem_dense > groq_dense && nim_dense > groq_dense,
+        "expected dense turn to prefer Gemini/NIM over 8K-TPM Groq: gem={gem_dense:.3} nim={nim_dense:.3} groq={groq_dense:.3}"
+    );
 }

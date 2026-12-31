@@ -3,6 +3,7 @@ import {
   type AppConfigSnapshot,
   type HistoryEntry,
   type ModelInfo,
+  type ModelSuggestion,
   PROVIDER_OPTIONS,
   type Provider,
   formatError,
@@ -22,6 +23,7 @@ export function SettingsWindow() {
     Partial<Record<Provider, ModelInfo[]>>
   >({});
   const [history, setHistory] = useState<HistoryEntry[]>([]);
+  const [suggestion, setSuggestion] = useState<ModelSuggestion | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<Feedback | null>(null);
 
@@ -170,6 +172,48 @@ export function SettingsWindow() {
       await ipc.setActiveModels(provider, nextPlanner, nextVision);
     } catch (err) {
       setFeedback({ tone: "error", message: formatError(err) });
+    }
+  }
+
+  const anyKeySaved = Boolean(
+    config && Object.values(config.key_status).some(Boolean),
+  );
+
+  async function handleSuggestModels() {
+    setBusy("suggest");
+    setFeedback(null);
+    try {
+      const rec = await ipc.suggestBestModels();
+      setSuggestion(rec);
+      setModelsByProvider((prev) => ({ ...prev, ...rec.healthy_catalog }));
+      setFeedback({
+        tone: rec.primary ? "ok" : "error",
+        message: rec.reason,
+      });
+    } catch (err) {
+      setFeedback({ tone: "error", message: formatError(err) });
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function handleApplySuggestion() {
+    if (!suggestion) return;
+    setBusy("apply");
+    setFeedback(null);
+    try {
+      await ipc.applyModelSuggestion(suggestion);
+      if (suggestion.primary) {
+        setProvider(suggestion.primary.provider);
+      }
+      setFeedback({
+        tone: "ok",
+        message: "Applied recommended primary, backup chain, and vision model.",
+      });
+    } catch (err) {
+      setFeedback({ tone: "error", message: formatError(err) });
+    } finally {
+      setBusy(null);
     }
   }
 
@@ -393,22 +437,128 @@ export function SettingsWindow() {
           </div>
         </div>
 
-        <label className="flex cursor-pointer items-center gap-2.5 border-t border-[var(--border-hairline)] pt-3 text-[12px] text-[var(--text-secondary)]">
-          <input
-            type="checkbox"
-            checked={config?.prefer_fastest_text ?? true}
-            onChange={(e) => {
-              const next = e.target.checked;
-              void ipc.setPreferFastestText(next).catch((err) => {
-                setFeedback({ tone: "error", message: formatError(err) });
-              });
-            }}
-            className="h-3.5 w-3.5 accent-[var(--accent-primary)]"
-          />
-          <span>
-            Prefer fastest text provider (Groq for text turns, Gemini for vision turns)
-          </span>
-        </label>
+        <div className="space-y-3 border-t border-[var(--border-hairline)] pt-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <label className="flex cursor-pointer items-center gap-2.5 text-[12px] text-[var(--text-primary)]">
+              <input
+                type="checkbox"
+                checked={config?.smart_auto ?? true}
+                onChange={(e) => {
+                  const next = e.target.checked;
+                  void ipc.setSmartAuto(next).catch((err) => {
+                    setFeedback({ tone: "error", message: formatError(err) });
+                  });
+                }}
+                className="h-3.5 w-3.5 accent-[var(--accent-primary)]"
+              />
+              <span>Smart Auto (recommended)</span>
+            </label>
+            <button
+              type="button"
+              disabled={!anyKeySaved || busy !== null}
+              onClick={() => void handleSuggestModels()}
+              className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-1.5 text-[12px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-40"
+              style={
+                anyKeySaved && busy === null
+                  ? { borderColor: "rgba(255, 122, 69, 0.45)" }
+                  : undefined
+              }
+            >
+              {busy === "suggest" ? "Checking live models..." : "Suggest Best Models"}
+            </button>
+          </div>
+
+          {suggestion && (
+            <div className="space-y-2.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3">
+              <p className="text-[12px] text-[var(--text-secondary)]">
+                {suggestion.reason}
+              </p>
+              <dl className="space-y-1.5 text-[12px]">
+                <div className="flex items-center justify-between gap-3">
+                  <dt className="shrink-0 text-[var(--text-secondary)]">Primary planner</dt>
+                  <dd className="flex min-w-0 items-center gap-2">
+                    <span className="font-mono-code truncate text-[11px] text-[var(--text-primary)]">
+                      {suggestion.primary
+                        ? `${suggestion.primary.provider}/${suggestion.primary.model}`
+                        : "none"}
+                    </span>
+                    {suggestion.primary && (
+                      <span
+                        className="font-mono-code shrink-0 rounded px-1.5 py-0.5 text-[10px]"
+                        style={{
+                          backgroundColor: "rgba(255, 122, 69, 0.14)",
+                          color: "var(--accent-primary)",
+                        }}
+                      >
+                        {suggestion.primary.latency_ms !== null
+                          ? `${suggestion.primary.latency_ms}ms`
+                          : suggestion.primary.headroom_badge}
+                      </span>
+                    )}
+                  </dd>
+                </div>
+
+                <div className="flex items-center justify-between gap-3">
+                  <dt className="shrink-0 text-[var(--text-secondary)]">Backup chain</dt>
+                  <dd className="font-mono-code truncate text-[11px] text-[var(--text-secondary)]">
+                    {suggestion.backup_chain.length > 0
+                      ? suggestion.backup_chain
+                          .slice(0, 3)
+                          .map((b) => `${b.provider}/${b.model}`)
+                          .join(", ")
+                      : "none"}
+                  </dd>
+                </div>
+
+                <div className="flex items-center justify-between gap-3">
+                  <dt className="shrink-0 text-[var(--text-secondary)]">Vision model</dt>
+                  <dd className="flex min-w-0 items-center gap-2">
+                    <span className="font-mono-code truncate text-[11px] text-[var(--text-primary)]">
+                      {suggestion.vision_model
+                        ? `${suggestion.vision_model.provider}/${suggestion.vision_model.model}`
+                        : "text-only"}
+                    </span>
+                    {suggestion.vision_model && (
+                      <span className="font-mono-code shrink-0 rounded border border-[var(--border-hairline)] px-1.5 py-0.5 text-[10px] text-[var(--text-secondary)]">
+                        {suggestion.vision_model.headroom_badge}
+                      </span>
+                    )}
+                  </dd>
+                </div>
+              </dl>
+
+              {suggestion.primary && (
+                <div className="flex justify-end pt-1">
+                  <button
+                    type="button"
+                    disabled={busy !== null}
+                    onClick={() => void handleApplySuggestion()}
+                    className="rounded-lg bg-[var(--accent-primary)] px-3 py-1.5 text-[12px] font-semibold text-zinc-950 disabled:opacity-50"
+                  >
+                    {busy === "apply" ? "Applying..." : "Apply Recommendation"}
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+
+          <label className="flex cursor-pointer items-center gap-2.5 text-[12px] text-[var(--text-secondary)]">
+            <input
+              type="checkbox"
+              checked={config?.prefer_fastest_text ?? true}
+              onChange={(e) => {
+                const next = e.target.checked;
+                void ipc.setPreferFastestText(next).catch((err) => {
+                  setFeedback({ tone: "error", message: formatError(err) });
+                });
+              }}
+              className="h-3.5 w-3.5 accent-[var(--accent-primary)]"
+            />
+            <span>
+              Prefer fastest text provider (Groq for text turns, Gemini for vision turns)
+            </span>
+          </label>
+        </div>
 
         <p className="border-t border-[var(--border-hairline)] pt-3 text-[12px] text-[var(--text-secondary)]">
           Screen content outside blocked apps is sent to your chosen provider.
