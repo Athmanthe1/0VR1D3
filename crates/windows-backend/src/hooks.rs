@@ -38,6 +38,8 @@ unsafe extern "system" fn keyboard_hook_proc(
     // `on_key_event` is lock-free, allocation-free, and panic-free.
     if ncode == HC_ACTION as i32 && lparam.0 != 0 {
         let msg = wparam.0 as u32;
+        // Only physical key-down events are forwarded: WM_KEYUP / WM_SYSKEYUP (e.g., trailing
+        // Enter release after starting a Drive task) must NEVER pause Drive.
         let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
         if is_down {
             let kb = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };

@@ -26,15 +26,18 @@ pub mod uia_worker;
 pub mod wgc_capture;
 
 pub use backend::{
-    enable_per_monitor_dpi_aware, get_window_rect, list_desktop_windows,
-    set_window_exclude_from_capture, start_input_hooks, InputHookHandle, WindowsBackend,
+    describe_window_hwnd, enable_per_monitor_dpi_aware, get_window_rect, list_desktop_windows,
+    set_window_exclude_from_capture, start_input_hooks, wait_until_start_keys_released,
+    InputHookHandle, WindowsBackend,
 };
 pub use input_math::{
-    compute_scaled_dimensions, downscale_bgra_to_rgba, encode_rgba_png, interpolate_mouse_path,
-    is_safe_app_query, is_safe_aumid, is_safe_http_url, match_start_menu_app, parse_key_chord,
-    split_typing_chunks, CaptureMeta, HeldInputTracker, KeySpec, MouseButton, ParsedChord,
-    StartMenuApp, StartMenuTarget, TextSegment, MAX_SCREENSHOT_WIDTH, MOUSE_MOVE_DURATION_MS,
-    MOUSE_MOVE_STEPS, SETTLE_MAX_MS, SETTLE_STABLE_MS, TYPING_CHUNK_CHARS,
+    classify_char_input, compute_scaled_dimensions, downscale_bgra_to_rgba, encode_rgba_png,
+    interpolate_mouse_path, is_safe_app_query, is_safe_aumid, is_safe_http_url,
+    is_win32_edit_class, match_start_menu_app, parse_key_chord, split_typing_chunks, CaptureMeta,
+    CharInputPlan, HeldInputTracker, KeySpec, MouseButton, ParsedChord, StartMenuApp,
+    StartMenuTarget, TextSegment, CHAR_PACING_MS, EDIT_CLEAR_SETTLE_MS, MAX_SCREENSHOT_WIDTH,
+    MOUSE_MOVE_DURATION_MS, MOUSE_MOVE_STEPS, SETTLE_MAX_MS, SETTLE_POLL_MS, SETTLE_STABLE_MS,
+    TYPING_CHUNK_CHARS, UNICODE_CHAR_PACING_MS, VK_CHAR_PACING_MS,
 };
 pub use model::{
     compute_overlay_layout, finalize_snapshot, format_overlay_label, format_window_list,
@@ -44,6 +47,7 @@ pub use model::{
 pub use safety_state::{
     global_safety, is_physical_keyboard_event, is_physical_mouse_event, monotonic_ms,
     rect_contains, MouseEventKind, PhysicalClickVerdict, SafetyState, APPROVAL_TIMEOUT_SECS,
-    DOUBLE_ESC_WINDOW_MS, OVR1D3_EXTRA_INFO, PHYSICAL_CLICK_WINDOW_MS, VK_ESCAPE_CODE,
+    DOUBLE_ESC_WINDOW_MS, MOUSE_PAUSE_DEADZONE_PX, OVR1D3_EXTRA_INFO, PHYSICAL_CLICK_WINDOW_MS,
+    VK_ESCAPE_CODE,
 };
 pub use secret_store::{default_store, target_name, MemorySecretStore, SecretStore};

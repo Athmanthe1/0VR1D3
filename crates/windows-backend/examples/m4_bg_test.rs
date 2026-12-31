@@ -18,7 +18,9 @@ mod win {
     use std::time::Duration;
     use windows::Win32::Foundation::POINT;
     use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetForegroundWindow};
-    use windows_backend::{enable_per_monitor_dpi_aware, list_desktop_windows, WindowsBackend};
+    use windows_backend::{
+        describe_window_hwnd, enable_per_monitor_dpi_aware, list_desktop_windows, WindowsBackend,
+    };
 
     fn cursor_pos() -> Option<(i32, i32)> {
         let mut pt = POINT::default();
@@ -129,6 +131,10 @@ mod win {
             "No focus theft:  {} (before={fg_before:#x}, after={fg_after:#x})",
             if focus_ok { "PASS" } else { "FAIL" }
         );
+        if fg_before != fg_after {
+            println!("  fg_before detail: {}", describe_window_hwnd(fg_before));
+            println!("  fg_after  detail: {}", describe_window_hwnd(fg_after));
+        }
         println!(
             "No mouse move:   {} (before={cur_before:?}, after={cur_after:?})",
             if mouse_ok { "PASS" } else { "FAIL" }

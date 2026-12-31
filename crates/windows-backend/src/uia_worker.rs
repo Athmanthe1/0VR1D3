@@ -5,6 +5,7 @@
 //! wedged worker thread is abandoned (never joined), and a fresh worker thread is
 //! spawned on the next call.
 
+use crate::input_math::is_win32_edit_class;
 use crate::model::{
     control_type_to_role, finalize_snapshot, is_window_blocked, should_keep_element, WindowInfo,
     MAX_ELEMENTS, MAX_WALK_NODES, UIA_TIMEOUT_MS,
@@ -19,7 +20,7 @@ use std::thread;
 use std::time::Duration;
 use windows::core::{BOOL, BSTR, PWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_ACCESS_DENIED, HANDLE, HWND, LPARAM, POINT, RECT,
+    CloseHandle, ERROR_ACCESS_DENIED, HANDLE, HWND, LPARAM, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
@@ -57,9 +58,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, EnumWindows, GetAncestor, GetClassNameW, GetForegroundWindow,
     GetSystemMetrics, GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW,
     GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
-    SetForegroundWindow, SetWindowDisplayAffinity, ShowWindow, WindowFromPoint, GA_ROOT,
-    GWL_EXSTYLE, GW_OWNER, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-    SM_YVIRTUALSCREEN, SW_RESTORE, WDA_EXCLUDEFROMCAPTURE, WS_EX_TOOLWINDOW,
+    SendMessageTimeoutW, SetForegroundWindow, SetWindowDisplayAffinity, ShowWindow,
+    WindowFromPoint, GA_ROOT, GWL_EXSTYLE, GW_OWNER, SMTO_ABORTIFHUNG, SM_CXVIRTUALSCREEN,
+    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_RESTORE, WDA_EXCLUDEFROMCAPTURE,
+    WM_SETTEXT, WS_EX_TOOLWINDOW,
 };
 
 use crate::model::VirtualDesktop;
@@ -209,6 +211,14 @@ fn window_class(hwnd: HWND) -> String {
         return String::new();
     }
     String::from_utf16_lossy(&buf[..copied as usize])
+}
+
+/// Public helper returning the Win32 class name for a raw HWND (diagnostics / tests).
+pub fn window_class_for_hwnd(hwnd_raw: isize) -> String {
+    if hwnd_raw == 0 {
+        return String::new();
+    }
+    window_class(HWND(hwnd_raw as *mut c_void))
 }
 
 fn window_pid(hwnd: HWND) -> u32 {
@@ -908,6 +918,33 @@ fn set_value_on_mta_thread(
     let hwnd = verify_target_allowed(hwnd_raw, policy_cfg)?;
     let el = find_element_by_key(automation, hwnd, key)?;
     ensure_not_password(&el)?;
+
+    // Native Win32 Edit / RichEdit* controls can internally steal focus when driven through
+    // Windows' UIA ValuePattern proxy. Send WM_SETTEXT directly with a bounded timeout instead.
+    if let Ok(ctrl_hwnd) = unsafe { el.CurrentNativeWindowHandle() } {
+        if !ctrl_hwnd.is_invalid() {
+            let class = window_class(ctrl_hwnd);
+            if is_win32_edit_class(&class) {
+                let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+                let mut sm_result: usize = 0;
+                let res = unsafe {
+                    SendMessageTimeoutW(
+                        ctrl_hwnd,
+                        WM_SETTEXT,
+                        WPARAM(0),
+                        LPARAM(wide.as_ptr() as isize),
+                        SMTO_ABORTIFHUNG,
+                        2_000,
+                        Some(&mut sm_result),
+                    )
+                };
+                if res.0 == 0 {
+                    return Err(format!("SendMessageTimeoutW(WM_SETTEXT) failed on {class}"));
+                }
+                return Ok("set via WM_SETTEXT".into());
+            }
+        }
+    }
 
     let pattern: IUIAutomationValuePattern = unsafe { el.GetCurrentPatternAs(UIA_ValuePatternId) }
         .map_err(|_| "element does not support UIA ValuePattern".to_string())?;

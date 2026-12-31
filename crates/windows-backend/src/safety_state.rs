@@ -22,6 +22,9 @@ pub const DOUBLE_ESC_WINDOW_MS: u64 = 500;
 pub const PHYSICAL_CLICK_WINDOW_MS: u64 = 500;
 /// Auto-decline timeout for the approval card (enforced in Rust).
 pub const APPROVAL_TIMEOUT_SECS: u64 = 60;
+/// Physical mouse movement deadzone (pixels) before pausing `Drive` mode, ignoring
+/// tiny optical sensor jitter.
+pub const MOUSE_PAUSE_DEADZONE_PX: i32 = 8;
 
 /// Normalized mouse event kind passed from `WH_MOUSE_LL` into `SafetyState`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -156,6 +159,8 @@ pub struct SafetyState {
     last_synth_mouse_plus_one: AtomicU64,
     last_consumed_click_plus_one: AtomicU64,
     rejected_synthetic_clicks: AtomicU64,
+    drive_anchor_set: AtomicBool,
+    drive_anchor_point: AtomicU64,
     phys_down: AtomicMouseSample,
     phys_up: AtomicMouseSample,
 }
@@ -180,6 +185,8 @@ impl SafetyState {
             last_synth_mouse_plus_one: AtomicU64::new(0),
             last_consumed_click_plus_one: AtomicU64::new(0),
             rejected_synthetic_clicks: AtomicU64::new(0),
+            drive_anchor_set: AtomicBool::new(false),
+            drive_anchor_point: AtomicU64::new(0),
             phys_down: AtomicMouseSample::new(),
             phys_up: AtomicMouseSample::new(),
         }
@@ -247,6 +254,8 @@ impl SafetyState {
         self.approval_esc_declined.store(false, Ordering::Release);
         self.last_esc_plus_one.store(0, Ordering::Release);
         self.last_cancel_ms_plus_one.store(0, Ordering::Release);
+        self.drive_anchor_set.store(false, Ordering::Release);
+        self.drive_anchor_point.store(0, Ordering::Release);
         self.drive_active.store(drive_mode, Ordering::Release);
         self.cancel.store(false, Ordering::SeqCst);
     }
@@ -254,6 +263,7 @@ impl SafetyState {
     /// Mark the active task as finished without clearing `cancel` (cleared only on next start).
     pub fn finish_task(&self) {
         self.drive_active.store(false, Ordering::Release);
+        self.drive_anchor_set.store(false, Ordering::Release);
         self.paused.store(false, Ordering::Release);
         self.approval_active.store(false, Ordering::Release);
         self.approval_esc_declined.store(false, Ordering::Release);
@@ -277,6 +287,7 @@ impl SafetyState {
 
     /// Resume a paused `Drive` task after user takeover.
     pub fn resume(&self) {
+        self.drive_anchor_set.store(false, Ordering::Release);
         self.paused.store(false, Ordering::Release);
     }
 
@@ -349,7 +360,30 @@ impl SafetyState {
         if self.drive_active.load(Ordering::Acquire)
             && !self.approval_active.load(Ordering::Acquire)
         {
-            self.paused.store(true, Ordering::Release);
+            match kind {
+                // Physical button-down or wheel immediately pauses Drive.
+                MouseEventKind::LeftDown | MouseEventKind::Other => {
+                    self.paused.store(true, Ordering::Release);
+                }
+                // Ignore trailing button-up so releasing a click used to start Drive doesn't pause.
+                MouseEventKind::LeftUp => {}
+                // Ignore tiny optical jitter under `MOUSE_PAUSE_DEADZONE_PX` from start/resume anchor.
+                MouseEventKind::Move => {
+                    if !self.drive_anchor_set.load(Ordering::Acquire) {
+                        self.drive_anchor_point
+                            .store(pack_point(x, y), Ordering::Release);
+                        self.drive_anchor_set.store(true, Ordering::Release);
+                    } else {
+                        let (ax, ay) =
+                            unpack_point(self.drive_anchor_point.load(Ordering::Acquire));
+                        let dx = x.saturating_sub(ax).saturating_abs();
+                        let dy = y.saturating_sub(ay).saturating_abs();
+                        if dx >= MOUSE_PAUSE_DEADZONE_PX || dy >= MOUSE_PAUSE_DEADZONE_PX {
+                            self.paused.store(true, Ordering::Release);
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -518,8 +552,12 @@ mod tests {
         s.resume();
         assert!(!s.is_paused());
 
-        // Physical mouse move pauses Drive.
-        s.on_mouse_event(MouseEventKind::Move, 120, 140, true, 300);
+        // Physical mouse move below 8 px deadzone does NOT pause Drive; >= 8 px pauses.
+        s.on_mouse_event(MouseEventKind::Move, 120, 140, true, 300); // sets anchor
+        assert!(!s.is_paused());
+        s.on_mouse_event(MouseEventKind::Move, 125, 144, true, 310); // 5px/4px jitter
+        assert!(!s.is_paused());
+        s.on_mouse_event(MouseEventKind::Move, 128, 140, true, 320); // 8px move
         assert!(s.is_paused());
         s.resume();
         assert!(!s.is_paused());
@@ -527,6 +565,30 @@ mod tests {
         // During an approval card prompt, physical mouse interaction does not spuriously pause.
         s.set_approval_active(true);
         s.on_mouse_event(MouseEventKind::LeftDown, 200, 200, true, 400);
+        assert!(!s.is_paused());
+    }
+
+    #[test]
+    fn escape_and_key_up_never_pause_drive_mode() {
+        let s = SafetyState::new();
+        s.start_new_task(true);
+
+        // Trailing Enter key-up (WM_KEYUP / WM_SYSKEYUP) must never pause Drive.
+        s.on_key_event(0x0D, false, true, 100);
+        assert!(!s.is_paused());
+        assert!(!s.is_cancelled());
+
+        // Single physical Esc must never pause Drive (so second Esc can arrive cleanly).
+        s.on_key_event(VK_ESCAPE_CODE, true, true, 200);
+        assert!(!s.is_paused());
+        assert!(!s.is_cancelled());
+        s.on_key_event(VK_ESCAPE_CODE, false, true, 250);
+        assert!(!s.is_paused());
+        assert!(!s.is_cancelled());
+
+        // Second physical Esc <= 500 ms kills the task without setting paused.
+        s.on_key_event(VK_ESCAPE_CODE, true, true, 450);
+        assert!(s.is_cancelled());
         assert!(!s.is_paused());
     }
 

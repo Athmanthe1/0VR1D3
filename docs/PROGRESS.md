@@ -361,3 +361,19 @@ First Windows run confirmed core Win32 primitives worked (`M4 ValuePattern`, `M5
    - Fixed `focus_window` and `set_target_hwnd` so `self.last_capture` is cleared **only** when switching to a different `target_hwnd` (re-focusing Paint after picking Brush/Pencil now preserves `last_capture` while switching apps still invalidates stale capture metadata).
    - Updated `m6_paint_test.rs` to log refocus warnings and explicitly assert `last_capture_meta().is_some()` before `Action::ClickPoint`.
 - **Verification (Linux Host):** `cargo fmt --all -- --check` PASS, `cargo clippy --workspace --all-targets -- -D warnings` PASS (`No issues found`), `cargo test --workspace` PASS (`61 passed (9 suites, 0.64s)`, including `utf16_char_units`/pacing constant checks and `set_target_hwnd` same-vs-different `last_capture` preservation assertions).
+
+### Step 6 Round-2 Windows Fixes (M4 / M5 — M6 PASSED)
+M6 (`m6_paint_test.exe`) passed on Windows. Fixed the three exact Win32 issues surfaced by M4 and M5:
+1. **Fix 1 — M4 Background focus theft (`uia_worker.rs`, `input_math.rs`, `backend.rs`, `examples/m4_bg_test.rs`):**
+   - Added `is_win32_edit_class` (`Edit`, `RichEdit*`) and updated `set_value_on_mta_thread` to inspect `CurrentNativeWindowHandle` + `GetClassNameW` and update native Win32 `Edit`/`RichEdit*` controls directly via `SendMessageTimeoutW(ctrl_hwnd, WM_SETTEXT, ..., SMTO_ABORTIFHUNG, 2_000, ...)` (bypassing Windows' focus-stealing UIA `ValuePattern` proxy), keeping `ValuePattern::SetValue` for non-Win32/UWP/XAML/browser controls.
+   - Added `describe_window_hwnd` (HWND, PID, class name, app, title) and printed both `fg_before` and `fg_after` details in `m4_bg_test.rs` whenever `fg_before != fg_after`.
+   - Re-verified via grep that no `Mode::Background` path calls `SetForegroundWindow`, `SetFocus`, or `SendInput`.
+2. **Fix 2 — M5 Win11 Notepad `VK_PACKET` clobbering (`input_math.rs`, `input_drive.rs`):**
+   - Added `classify_char_input`, `VK_CHAR_PACING_MS = 5`, and `UNICODE_CHAR_PACING_MS = 25`.
+   - Updated `type_text_chunked` to query target window `HKL` (`GetKeyboardLayout(GetWindowThreadProcessId(...))`) and emit hardware virtual-key events (`VkKeyScanExW` + `MapVirtualKeyExW(..., MAPVK_VK_TO_VSC, ...)`) for printable ASCII (`0x20..=0x7E`) requiring only shift state `0` or `1` (wrapping `VK_SHIFT` in the RAII `InputGuard` and tagging every `INPUT` with `OVR1D3_EXTRA_INFO`).
+   - Kept `KEYEVENTF_UNICODE` strictly as fallback for non-ASCII / AltGr / unmappable chars with `25 ms` pacing, `5 ms` VK pacing, `50 ms` settle after `Ctrl+A`/`BackSpace`/`Ctrl+S`, 20-char chunk checks, and `\n`→`Shift+Enter`.
+3. **Fix 3 — M5 hook race (`safety_state.rs`, `hooks.rs`, `input_drive.rs`, `backend.rs`, `src-tauri/src/lib.rs`, `examples/m5_drive_test.rs`):**
+   - Confirmed `WH_KEYBOARD_LL` ignores `WM_KEYUP`/`WM_SYSKEYUP` (documented inline) and `SafetyState::on_key_event` never pauses on `VK_ESCAPE` or key-up.
+   - Added `MOUSE_PAUSE_DEADZONE_PX = 8` with start/resume cursor anchor so tiny optical jitter and trailing `LeftUp` never falsely pause `Drive`.
+   - Added `wait_until_start_keys_released()` (waits until physical `VK_RETURN` and all modifiers are up) and called it **before** `start_new_task(true)` in both `src-tauri` (on the spawned engine thread) and `m5_drive_test.rs`.
+- **Verification (Linux Host):** `cargo fmt --all -- --check` PASS, `cargo clippy --workspace --all-targets -- -D warnings` PASS (`No issues found`), `cargo test --workspace` PASS (`63 passed (9 suites, 0.63s)` — added `ascii_vk_vs_unicode_classification_and_shift_raii_tracking` and `escape_and_key_up_never_pause_drive_mode`, plus updated `drive_mode_pauses_on_physical_input_only` for the 8 px deadzone). All Win32 API signatures verified directly against `windows-0.101.0` crate source (`HKL` lives inside `Win32::UI::Input::KeyboardAndMouse`).

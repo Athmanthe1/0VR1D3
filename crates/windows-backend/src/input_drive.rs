@@ -9,9 +9,10 @@
 //!   them in LIFO order on stop, pause, error, or panic (zero stuck keys).
 
 use crate::input_math::{
-    interpolate_mouse_path, parse_key_chord, split_typing_chunks, utf16_char_units,
-    HeldInputTracker, KeySpec, MouseButton, TextSegment, CHAR_PACING_MS, EDIT_CLEAR_SETTLE_MS,
+    classify_char_input, interpolate_mouse_path, parse_key_chord, split_typing_chunks,
+    CharInputPlan, HeldInputTracker, KeySpec, MouseButton, TextSegment, EDIT_CLEAR_SETTLE_MS,
     MODIFIER_WAIT_MAX_MS, MOUSE_MOVE_DURATION_MS, MOUSE_MOVE_STEPS, TYPING_CHUNK_CHARS,
+    UNICODE_CHAR_PACING_MS, VK_CHAR_PACING_MS,
 };
 use crate::safety_state::{global_safety, OVR1D3_EXTRA_INFO};
 use crate::uia_worker::virtual_desktop;
@@ -23,12 +24,13 @@ use std::thread;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
-    KEYBD_EVENT_FLAGS, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE,
-    MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
-    MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
-    MOUSEEVENTF_WHEEL, MOUSEINPUT, VIRTUAL_KEY, VK_CONTROL, VK_LCONTROL, VK_LMENU, VK_LSHIFT,
-    VK_LWIN, VK_MENU, VK_RCONTROL, VK_RETURN, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
+    GetAsyncKeyState, GetKeyboardLayout, MapVirtualKeyExW, SendInput, VkKeyScanExW, INPUT, INPUT_0,
+    INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_EXTENDEDKEY,
+    KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL,
+    MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
+    MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT, VIRTUAL_KEY,
+    VK_CONTROL, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL, VK_RETURN,
+    VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetAncestor, GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId, GA_ROOT, WHEEL_DELTA,
@@ -69,7 +71,7 @@ fn make_mouse_input(
     }
 }
 
-fn make_vk_input(spec: KeySpec, key_up: bool) -> INPUT {
+fn make_vk_input_with_scan(spec: KeySpec, scan: u16, key_up: bool) -> INPUT {
     let mut flags = KEYBD_EVENT_FLAGS(0);
     if spec.extended {
         flags |= KEYEVENTF_EXTENDEDKEY;
@@ -82,13 +84,17 @@ fn make_vk_input(spec: KeySpec, key_up: bool) -> INPUT {
         Anonymous: INPUT_0 {
             ki: KEYBDINPUT {
                 wVk: VIRTUAL_KEY(spec.vk),
-                wScan: 0,
+                wScan: scan,
                 dwFlags: flags,
                 time: 0,
                 dwExtraInfo: OVR1D3_EXTRA_INFO,
             },
         },
     }
+}
+
+fn make_vk_input(spec: KeySpec, key_up: bool) -> INPUT {
+    make_vk_input_with_scan(spec, 0, key_up)
 }
 
 fn make_unicode_input(code_unit: u16, key_up: bool) -> INPUT {
@@ -143,20 +149,38 @@ impl InputGuard {
         }
     }
 
-    pub fn key_down(&mut self, spec: KeySpec) -> Result<(), String> {
+    pub fn key_down_with_scan(&mut self, spec: KeySpec, scan: u16) -> Result<(), String> {
         self.tracker.record_key_down(spec);
-        let res = send_inputs(&[make_vk_input(spec, false)]);
+        let res = send_inputs(&[make_vk_input_with_scan(spec, scan, false)]);
         if res.is_err() {
             // Best-effort release if SendInput partially failed.
-            let _ = unsafe { SendInput(&[make_vk_input(spec, true)], size_of::<INPUT>() as i32) };
+            let _ = unsafe {
+                SendInput(
+                    &[make_vk_input_with_scan(spec, scan, true)],
+                    size_of::<INPUT>() as i32,
+                )
+            };
             self.tracker.record_key_up(spec);
         }
         res
     }
 
-    pub fn key_up(&mut self, spec: KeySpec) {
-        let _ = unsafe { SendInput(&[make_vk_input(spec, true)], size_of::<INPUT>() as i32) };
+    pub fn key_up_with_scan(&mut self, spec: KeySpec, scan: u16) {
+        let _ = unsafe {
+            SendInput(
+                &[make_vk_input_with_scan(spec, scan, true)],
+                size_of::<INPUT>() as i32,
+            )
+        };
         self.tracker.record_key_up(spec);
+    }
+
+    pub fn key_down(&mut self, spec: KeySpec) -> Result<(), String> {
+        self.key_down_with_scan(spec, 0)
+    }
+
+    pub fn key_up(&mut self, spec: KeySpec) {
+        self.key_up_with_scan(spec, 0);
     }
 
     pub fn button_down(&mut self, btn: MouseButton) -> Result<(), String> {
@@ -265,6 +289,10 @@ fn any_modifier_down() -> bool {
         .any(|vk| (unsafe { GetAsyncKeyState(vk.0 as i32) } as u16 & 0x8000) != 0)
 }
 
+fn any_start_key_down() -> bool {
+    any_modifier_down() || (unsafe { GetAsyncKeyState(VK_RETURN.0 as i32) } as u16 & 0x8000) != 0
+}
+
 /// Wait until physical Ctrl, Alt, Shift, and Win keys are released before typing/hotkeys.
 pub fn wait_modifiers_released(cancel: &AtomicBool) -> Result<(), String> {
     let deadline = Instant::now() + Duration::from_millis(MODIFIER_WAIT_MAX_MS);
@@ -276,6 +304,15 @@ pub fn wait_modifiers_released(cancel: &AtomicBool) -> Result<(), String> {
         thread::sleep(Duration::from_millis(20));
     }
     Ok(())
+}
+
+/// Wait until physical `Enter` and all modifiers (`Ctrl`, `Alt`, `Shift`, `Win`) are released
+/// BEFORE arming `drive_active` so pressing Enter to launch a task never pauses Drive.
+pub fn wait_start_keys_released() {
+    let deadline = Instant::now() + Duration::from_millis(MODIFIER_WAIT_MAX_MS);
+    while any_start_key_down() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
 }
 
 fn send_cursor_abs(x: i32, y: i32) -> Result<(), String> {
@@ -387,16 +424,22 @@ fn sleep_check_stop(total_ms: u64, cancel: &AtomicBool) -> Result<(), String> {
     check_stop_or_pause(cancel)
 }
 
-/// Type Unicode text in chunks of 20 characters, converting `\n` / `\r\n` to `Shift+Enter`,
-/// and checking `cancel`, `paused`, and foreground focus between chunks.
-/// Inside each chunk, characters are paced individually (`CHAR_PACING_MS`) so WinUI 3
-/// editors (like Windows 11 Notepad `RichEditD2DPT`) do not drop or reorder bursts.
+/// Type text in chunks of 20 characters, converting `\n` / `\r\n` to `Shift+Enter`,
+/// and checking `cancel`, `paused`, and foreground focus between chunks and characters.
+///
+/// For printable ASCII (`0x20..=0x7E`), translates through the target window's keyboard layout
+/// (`VkKeyScanExW` + `MapVirtualKeyExW`) and emits hardware virtual-key `INPUT` events
+/// (wrapping `VK_SHIFT` in the RAII `InputGuard`) so Win11 Notepad (`RichEditD2DPT`) never
+/// clobbers queued `VK_PACKET` Unicode slots. Falls back to `KEYEVENTF_UNICODE` with a
+/// conservative `UNICODE_CHAR_PACING_MS` delay only for non-ASCII or non-Shift chords.
 pub fn type_text_chunked(
     target_hwnd: isize,
     text: &str,
     cancel: &AtomicBool,
 ) -> Result<(), String> {
     wait_modifiers_released(cancel)?;
+    let target_tid = unsafe { GetWindowThreadProcessId(HWND(target_hwnd as *mut c_void), None) };
+    let hkl = unsafe { GetKeyboardLayout(target_tid) };
     let segments = split_typing_chunks(text, TYPING_CHUNK_CHARS);
 
     for seg in segments {
@@ -405,16 +448,50 @@ pub fn type_text_chunked(
 
         match seg {
             TextSegment::Text(chunk) => {
-                for units in utf16_char_units(&chunk) {
+                for ch in chunk.chars() {
                     check_stop_or_pause(cancel)?;
                     ensure_foreground_target(target_hwnd)?;
-                    let mut inputs = Vec::with_capacity(units.len() * 2);
-                    for unit in units {
-                        inputs.push(make_unicode_input(unit, false));
-                        inputs.push(make_unicode_input(unit, true));
+
+                    let scan_opt = if matches!(ch as u32, 0x20..=0x7E) {
+                        Some(unsafe { VkKeyScanExW(ch as u16, hkl) })
+                    } else {
+                        None
+                    };
+
+                    match classify_char_input(ch, scan_opt) {
+                        CharInputPlan::VirtualKey { vk, shift } => {
+                            let vsc =
+                                unsafe { MapVirtualKeyExW(vk as u32, MAPVK_VK_TO_VSC, Some(hkl)) }
+                                    as u16;
+                            let mut guard = InputGuard::new();
+                            let shift_spec = KeySpec {
+                                vk: VK_SHIFT.0,
+                                extended: false,
+                            };
+                            let key_spec = KeySpec {
+                                vk,
+                                extended: false,
+                            };
+                            if shift {
+                                guard.key_down(shift_spec)?;
+                            }
+                            guard.key_down_with_scan(key_spec, vsc)?;
+                            guard.key_up_with_scan(key_spec, vsc);
+                            drop(guard);
+                            sleep_check_stop(VK_CHAR_PACING_MS, cancel)?;
+                        }
+                        CharInputPlan::Unicode => {
+                            let mut tmp = [0u16; 2];
+                            let units = ch.encode_utf16(&mut tmp);
+                            let mut inputs = Vec::with_capacity(units.len() * 2);
+                            for &unit in units.iter() {
+                                inputs.push(make_unicode_input(unit, false));
+                                inputs.push(make_unicode_input(unit, true));
+                            }
+                            send_inputs(&inputs)?;
+                            sleep_check_stop(UNICODE_CHAR_PACING_MS, cancel)?;
+                        }
                     }
-                    send_inputs(&inputs)?;
-                    sleep_check_stop(CHAR_PACING_MS, cancel)?;
                 }
             }
             TextSegment::ShiftEnter => {
@@ -432,7 +509,8 @@ pub fn type_text_chunked(
                 thread::sleep(Duration::from_millis(16));
                 guard.key_up(enter);
                 guard.key_up(shift);
-                sleep_check_stop(CHAR_PACING_MS, cancel)?;
+                drop(guard);
+                sleep_check_stop(VK_CHAR_PACING_MS, cancel)?;
             }
         }
         sleep_check_stop(12, cancel)?;

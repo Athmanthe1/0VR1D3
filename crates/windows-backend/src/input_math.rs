@@ -15,8 +15,12 @@ use std::io::Cursor;
 pub const MAX_SCREENSHOT_WIDTH: u32 = 1280;
 /// Maximum Unicode scalar values sent in a single `KEYEVENTF_UNICODE` typing chunk.
 pub const TYPING_CHUNK_CHARS: usize = 20;
-/// Delay (ms) between individual characters inside a chunk so WinUI 3 controls
-/// (e.g., Windows 11 Notepad `RichEditD2DPT`) never drop or reorder bursts.
+/// Delay (ms) between hardware virtual-key characters in `Drive` mode.
+pub const VK_CHAR_PACING_MS: u64 = 5;
+/// Conservative delay (ms) after fallback `KEYEVENTF_UNICODE` (`VK_PACKET`) characters
+/// so WinUI 3 editors drain each event before the next character arrives.
+pub const UNICODE_CHAR_PACING_MS: u64 = 25;
+/// Delay (ms) between individual characters inside a chunk (legacy alias).
 pub const CHAR_PACING_MS: u64 = 8;
 /// Short settle delay (ms) after selection-clear keys (`Ctrl+A`, `BackSpace`) or `Ctrl+S`.
 pub const EDIT_CLEAR_SETTLE_MS: u64 = 50;
@@ -611,6 +615,47 @@ pub fn split_typing_chunks(text: &str, max_chars: usize) -> Vec<TextSegment> {
     segments
 }
 
+/// Return true when a Win32 window class name represents a native `Edit` or `RichEdit*`
+/// control whose text can be updated safely via `WM_SETTEXT` without stealing focus.
+pub fn is_win32_edit_class(class_name: &str) -> bool {
+    let lower = class_name.trim().to_ascii_lowercase();
+    lower == "edit" || lower.starts_with("richedit")
+}
+
+/// Strategy chosen for typing a single character in `Drive` mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CharInputPlan {
+    /// Printable ASCII mapped via `VkKeyScanExW` requiring only none (`0`) or `Shift` (`1`).
+    VirtualKey { vk: u16, shift: bool },
+    /// Fallback to `KEYEVENTF_UNICODE` (`VK_PACKET`) for non-ASCII or non-Shift chords.
+    Unicode,
+}
+
+/// Classify a character using the return value of `VkKeyScanExW`.
+/// Only uses hardware VK events for printable ASCII (`0x20..=0x7E`) when `VkKeyScanExW`
+/// succeeds (`!= -1`) and requires strictly no modifiers (`0`) or `Shift` (`1`) — never `Ctrl`/`Alt`.
+pub fn classify_char_input(ch: char, vk_scan_result: Option<i16>) -> CharInputPlan {
+    if !matches!(ch as u32, 0x20..=0x7E) {
+        return CharInputPlan::Unicode;
+    }
+    let Some(scan) = vk_scan_result else {
+        return CharInputPlan::Unicode;
+    };
+    if scan == -1 {
+        return CharInputPlan::Unicode;
+    }
+    let vk = (scan & 0xFF) as u16;
+    let shift_state = ((scan >> 8) & 0xFF) as u8;
+    if vk == 0 {
+        return CharInputPlan::Unicode;
+    }
+    match shift_state {
+        0 => CharInputPlan::VirtualKey { vk, shift: false },
+        1 => CharInputPlan::VirtualKey { vk, shift: true },
+        _ => CharInputPlan::Unicode,
+    }
+}
+
 /// Group a text chunk into per-character UTF-16 code-unit sequences so BMP characters
 /// are sent one down+up pair at a time and astral characters (surrogate pairs) stay intact.
 pub fn utf16_char_units(chunk: &str) -> Vec<Vec<u16>> {
@@ -963,8 +1008,68 @@ mod tests {
         assert_eq!(units[0].len(), 1);
         assert_eq!(units[1].len(), 2); // surrogate pair for 😀
         assert_eq!(units[2].len(), 1);
-        assert_eq!(CHAR_PACING_MS, 8);
+        assert_eq!(VK_CHAR_PACING_MS, 5);
+        assert_eq!(UNICODE_CHAR_PACING_MS, 25);
         assert_eq!(EDIT_CLEAR_SETTLE_MS, 50);
+    }
+
+    #[test]
+    fn ascii_vk_vs_unicode_classification_and_shift_raii_tracking() {
+        // Plain lowercase ASCII 'n' (shift=0, vk=0x4E) -> hardware VK without Shift.
+        assert_eq!(
+            classify_char_input('n', Some(0x004E)),
+            CharInputPlan::VirtualKey {
+                vk: 0x4E,
+                shift: false
+            }
+        );
+        // Uppercase/shifted ASCII 'A' (shift=1, vk=0x41) -> hardware VK with Shift.
+        assert_eq!(
+            classify_char_input('A', Some(0x0141)),
+            CharInputPlan::VirtualKey {
+                vk: 0x41,
+                shift: true
+            }
+        );
+        // Ctrl/Alt/AltGr shift bits (>= 2) -> never synthesize modifier chords; fall back to Unicode.
+        assert_eq!(
+            classify_char_input('@', Some(0x0632)),
+            CharInputPlan::Unicode
+        );
+        assert_eq!(
+            classify_char_input('e', Some(0x0245)),
+            CharInputPlan::Unicode
+        );
+        // Unmappable (-1) or non-ASCII -> Unicode fallback.
+        assert_eq!(classify_char_input('a', Some(-1)), CharInputPlan::Unicode);
+        assert_eq!(
+            classify_char_input('é', Some(0x0045)),
+            CharInputPlan::Unicode
+        );
+        assert_eq!(classify_char_input('—', None), CharInputPlan::Unicode);
+
+        // Win32 Edit class matcher.
+        assert!(is_win32_edit_class("Edit"));
+        assert!(is_win32_edit_class("EDIT"));
+        assert!(is_win32_edit_class("RichEdit50W"));
+        assert!(is_win32_edit_class("RichEditD2DPT"));
+        assert!(!is_win32_edit_class("TextBox"));
+        assert!(!is_win32_edit_class("Button"));
+
+        // Verify RAII tracker releases target key before VK_SHIFT (LIFO).
+        let mut tracker = HeldInputTracker::new();
+        let shift = KeySpec {
+            vk: VK_SHIFT_U16,
+            extended: false,
+        };
+        let key_a = KeySpec {
+            vk: 0x41,
+            extended: false,
+        };
+        tracker.record_key_down(shift);
+        tracker.record_key_down(key_a);
+        let (_, keys) = tracker.drain_release_order();
+        assert_eq!(keys, vec![key_a, shift]);
     }
 
     #[test]

@@ -19,7 +19,8 @@ mod win {
         VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
     };
     use windows_backend::{
-        enable_per_monitor_dpi_aware, global_safety, input_drive, start_input_hooks, WindowsBackend,
+        enable_per_monitor_dpi_aware, global_safety, input_drive, start_input_hooks,
+        wait_until_start_keys_released, WindowsBackend, EDIT_CLEAR_SETTLE_MS,
     };
 
     const DISK_FLUSH_TIMEOUT: Duration = Duration::from_millis(2_500);
@@ -108,9 +109,9 @@ mod win {
 
         let mut passed = 0u32;
         for i in 1..=5 {
+            wait_until_start_keys_released();
             global_safety().start_new_task(true);
             let cancel = global_safety().cancel_flag();
-            let _ = input_drive::wait_modifiers_released(cancel);
             let _ = backend.focus_window(notepad.index);
             thread::sleep(Duration::from_millis(200));
 
@@ -140,8 +141,10 @@ mod win {
 
             let expected = format!("0VR1D3 M5 Drive run #{i}/5 - verified SendInput");
             let res = input_drive::replace_text_via_drive(hwnd, &expected, cancel).and_then(|()| {
-                thread::sleep(Duration::from_millis(50));
-                input_drive::press_key_chord(hwnd, "ctrl+s", cancel)
+                thread::sleep(Duration::from_millis(EDIT_CLEAR_SETTLE_MS));
+                let r = input_drive::press_key_chord(hwnd, "ctrl+s", cancel);
+                thread::sleep(Duration::from_millis(EDIT_CLEAR_SETTLE_MS));
+                r
             });
 
             let (matched, actual) = if res.is_ok() {
@@ -171,6 +174,9 @@ mod win {
 
         let _ = backend.focus_window(notepad.index);
         thread::sleep(Duration::from_millis(300));
+        // Wait for physical Enter and modifiers to release BEFORE arming drive_active so
+        // trailing Enter key-up cannot spuriously pause the stress test.
+        wait_until_start_keys_released();
         global_safety().start_new_task(true);
         let cancel = global_safety().cancel_flag();
         let long_text = "STOP_TEST_0VR1D3_".repeat(25);

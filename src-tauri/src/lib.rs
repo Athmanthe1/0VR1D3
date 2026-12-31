@@ -687,8 +687,8 @@ fn start_task(
         return Err("A task is already running. Press Stop first.".into());
     }
 
-    // Clear cancel ONLY when a brand-new task starts (Spec M3).
-    global_safety().start_new_task(mode == Mode::Drive);
+    // Clear cancel and arm task state inside the engine thread after any start Enter/modifier
+    // keys are released so launching a Drive run never immediately pauses on trailing key-up.
     let running = Arc::clone(&state.task_running);
     let pending_approval = Arc::clone(&state.pending_approval);
     let next_approval_token = Arc::clone(&state.next_approval_token);
@@ -699,6 +699,10 @@ fn start_task(
         .name("ovr1d3-engine".into())
         .spawn(move || {
             let _running_guard = RunningGuard(running);
+            if mode == Mode::Drive {
+                windows_backend::wait_until_start_keys_released();
+            }
+            global_safety().start_new_task(mode == Mode::Drive);
             let mut human =
                 TauriHuman::new(app.clone(), mode, pending_approval, next_approval_token);
             human.emit("running", &format!("Starting {mode:?} task..."), false);

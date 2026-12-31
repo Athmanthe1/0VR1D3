@@ -85,6 +85,33 @@ pub fn start_input_hooks() -> Result<InputHookHandle, String> {
     }
 }
 
+/// Wait until physical `Enter` and modifier keys (`Ctrl`, `Alt`, `Shift`, `Win`) are released
+/// before arming `drive_active` (no-op on non-Windows hosts).
+pub fn wait_until_start_keys_released() {
+    #[cfg(windows)]
+    crate::input_drive::wait_start_keys_released();
+}
+
+/// Format HWND, PID, Win32 class name, and title for diagnostics (e.g. M4 focus-theft reports).
+pub fn describe_window_hwnd(hwnd: isize) -> String {
+    #[cfg(windows)]
+    {
+        if hwnd == 0 {
+            return "hwnd=0x0 (none)".into();
+        }
+        let info = crate::uia_worker::window_info_for_hwnd(hwnd, 0);
+        let class = crate::uia_worker::window_class_for_hwnd(hwnd);
+        format!(
+            "hwnd={hwnd:#x} pid={} class={class:?} app={:?} title={:?}",
+            info.pid, info.app, info.title
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        format!("hwnd={hwnd:#x} (non-Windows)")
+    }
+}
+
 /// Enumerate visible top-level windows (empty on non-Windows hosts).
 pub fn list_desktop_windows() -> Result<Vec<WindowInfo>, String> {
     #[cfg(windows)]
