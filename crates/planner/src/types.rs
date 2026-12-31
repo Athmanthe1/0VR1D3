@@ -101,23 +101,36 @@ pub struct ModelInfo {
     pub context_window: Option<u64>,
 }
 
-/// Concrete provider, live-selected model ID, optional vision model ID, and API key for planner calls.
+/// Concrete provider, live-selected model ID, optional vision model ID, fallback chain,
+/// and API key for planner calls.
 #[derive(Debug, Clone)]
 pub struct ProviderTarget {
     pub provider: Provider,
     pub model: String,
+    pub supports_vision: bool,
     pub vision_model: Option<String>,
+    pub fallback_models: Vec<ModelInfo>,
     pub api_key: ApiKey,
 }
 
 impl ProviderTarget {
     pub fn new(provider: Provider, model: impl Into<String>, api_key: ApiKey) -> Self {
+        let model = model.into();
+        let supports_vision = crate::providers::infer_supports_vision(provider, &model);
         Self {
             provider,
-            model: model.into(),
+            model,
+            supports_vision,
             vision_model: None,
+            fallback_models: Vec::new(),
             api_key,
         }
+    }
+
+    /// Explicitly set whether the primary `model` supports multimodal image inputs.
+    pub fn with_supports_vision(mut self, supports_vision: bool) -> Self {
+        self.supports_vision = supports_vision;
+        self
     }
 
     /// Attach an optional vision model used automatically on turns with a screenshot image.
@@ -125,6 +138,12 @@ impl ProviderTarget {
         self.vision_model = vision_model
             .map(|m| m.trim().to_string())
             .filter(|m| !m.is_empty());
+        self
+    }
+
+    /// Attach live-discovered fallback models for this provider (zero hard-coded IDs).
+    pub fn with_fallback_models(mut self, models: Vec<ModelInfo>) -> Self {
+        self.fallback_models = models;
         self
     }
 
@@ -139,6 +158,22 @@ impl ProviderTarget {
             }
         }
         self.model.trim()
+    }
+
+    /// Return whether the model selected for `has_image` supports image payloads.
+    pub fn supports_vision_for_turn(&self, has_image: bool) -> bool {
+        if has_image {
+            if let Some(ref vm) = self.vision_model {
+                let trimmed = vm.trim();
+                if !trimmed.is_empty() {
+                    if let Some(info) = self.fallback_models.iter().find(|m| m.id == trimmed) {
+                        return info.supports_vision;
+                    }
+                    return crate::providers::infer_supports_vision(self.provider, trimmed);
+                }
+            }
+        }
+        self.supports_vision
     }
 }
 
@@ -159,6 +194,14 @@ pub enum ConnectorError {
     RateLimited {
         provider: Provider,
         retry_after_secs: Option<u64>,
+        retry_after_ms: Option<u64>,
+        message: String,
+    },
+
+    #[error("{provider} service unavailable (HTTP {status}): {message}")]
+    ServiceUnavailable {
+        provider: Provider,
+        status: u16,
         message: String,
     },
 

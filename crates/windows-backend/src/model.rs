@@ -425,6 +425,72 @@ pub fn is_browser_app(app: &str) -> bool {
     )
 }
 
+/// Returns `true` if a browser window title is a blank/new-tab/loading placeholder.
+pub fn is_placeholder_browser_title(title: &str) -> bool {
+    let t = title.trim().to_ascii_lowercase();
+    if t.is_empty() {
+        return true;
+    }
+    const PLACEHOLDERS: &[&str] = &[
+        "new tab",
+        "untitled",
+        "about:blank",
+        "loading",
+        "opening...",
+        "microsoft edge",
+        "google chrome",
+        "mozilla firefox",
+        "brave",
+    ];
+    PLACEHOLDERS.iter().any(|p| {
+        t == *p
+            || t.starts_with("new tab -")
+            || t.starts_with("new tab \u{2014}")
+            || t.starts_with("untitled -")
+            || t.starts_with("about:blank -")
+            || t.starts_with("loading...")
+    })
+}
+
+/// Extract the host stem (e.g., `"example"` from `"https://example.com/path"`) for URL handoff checks.
+pub fn url_host_hint(url: &str) -> Option<(String, String)> {
+    let stripped = url
+        .trim()
+        .strip_prefix("https://")
+        .or_else(|| url.trim().strip_prefix("http://"))?;
+    let host = stripped
+        .split(['/', '?', '#'])
+        .next()?
+        .split(':')
+        .next()?
+        .trim()
+        .to_ascii_lowercase();
+    let host = host.strip_prefix("www.").unwrap_or(&host).to_string();
+    if host.is_empty() {
+        return None;
+    }
+    let stem = host.split('.').next().unwrap_or(&host).to_string();
+    Some((host, stem))
+}
+
+/// Returns `true` once a browser window title reflects navigation to `url` (either matching
+/// the URL host/stem or switching off the previous/placeholder title).
+pub fn is_url_handoff_ready(title: &str, before_title: Option<&str>, url: &str) -> bool {
+    let lower = title.trim().to_ascii_lowercase();
+    if lower.is_empty() || is_placeholder_browser_title(title) {
+        return false;
+    }
+    if let Some((host, stem)) = url_host_hint(url) {
+        if lower.contains(&host) || (stem.len() >= 3 && lower.contains(&stem)) {
+            return true;
+        }
+    }
+    match before_title {
+        Some(prev) => title.trim() != prev.trim(),
+        None => true,
+    }
+}
+
 /// Returns `true` if a top-level window's executable name or title plausibly matches
 /// a launched Start Menu app name or original query.
 pub fn window_matches_app_query(win: &WindowInfo, query: &str) -> bool {
@@ -796,5 +862,32 @@ mod tests {
         assert!(closed.title.contains("list_windows"));
         assert!(closed.elements.is_empty());
         assert!(!closed.own_window);
+
+        // URL handoff detection ignores blank/new-tab titles and resolves on host or new page title.
+        assert!(!is_url_handoff_ready(
+            "New Tab - Google Chrome",
+            Some("New Tab - Google Chrome"),
+            "https://example.com"
+        ));
+        assert!(!is_url_handoff_ready(
+            "Google Chrome",
+            None,
+            "https://example.com"
+        ));
+        assert!(!is_url_handoff_ready(
+            "Inbox - Google Chrome",
+            Some("Inbox - Google Chrome"),
+            "https://example.com"
+        ));
+        assert!(is_url_handoff_ready(
+            "Example Domain - Google Chrome",
+            Some("New Tab - Google Chrome"),
+            "https://example.com"
+        ));
+        assert!(is_url_handoff_ready(
+            "Example Domain - Microsoft Edge",
+            None,
+            "https://example.com"
+        ));
     }
 }

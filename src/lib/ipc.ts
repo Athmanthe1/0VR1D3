@@ -21,6 +21,7 @@ export interface AppConfigSnapshot {
   active_provider: Provider;
   planner_models: Partial<Record<Provider, string>>;
   vision_models: Partial<Record<Provider, string>>;
+  prefer_fastest_text?: boolean;
   key_status: Partial<Record<Provider, boolean>>;
   secret_backend: string;
 }
@@ -132,6 +133,8 @@ export const ipc = {
       plannerModel,
       visionModel,
     }),
+  setPreferFastestText: (prefer: boolean) =>
+    invoke<void>("set_prefer_fastest_text", { prefer }),
 
   saveApiKey: (provider: Provider, key: string) =>
     invoke<void>("save_api_key", { provider, key }),

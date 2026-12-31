@@ -392,6 +392,23 @@ export function SettingsWindow() {
           </div>
         </div>
 
+        <label className="flex cursor-pointer items-center gap-2.5 border-t border-[var(--border-hairline)] pt-3 text-[12px] text-[var(--text-secondary)]">
+          <input
+            type="checkbox"
+            checked={config?.prefer_fastest_text ?? true}
+            onChange={(e) => {
+              const next = e.target.checked;
+              void ipc.setPreferFastestText(next).catch((err) => {
+                setFeedback({ tone: "error", message: formatError(err) });
+              });
+            }}
+            className="h-3.5 w-3.5 accent-[var(--accent-primary)]"
+          />
+          <span>
+            Prefer fastest text provider (Groq for text turns, Gemini for vision turns)
+          </span>
+        </label>
+
         <p className="border-t border-[var(--border-hairline)] pt-3 text-[12px] text-[var(--text-secondary)]">
           Screen content outside blocked apps is sent to your chosen provider.
           If both Gemini and Groq have a saved key and model, the other provider acts as automatic backup.

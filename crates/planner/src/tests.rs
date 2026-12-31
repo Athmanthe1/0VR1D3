@@ -651,7 +651,9 @@ fn rate_limit_429_falls_back_from_gemini_to_groq() {
     ]);
     let primary = ProviderTarget::new(Provider::Gemini, "gemini-test", ApiKey::new("gem-key"));
     let backup = ProviderTarget::new(Provider::Groq, "groq-test", ApiKey::new("groq-key"));
-    let mut planner = MultiProviderPlanner::new(conn, primary, Some(backup)).expect("planner");
+    let mut planner = MultiProviderPlanner::new(conn, primary, Some(backup))
+        .expect("planner")
+        .with_prefer_fastest_text(false);
 
     let screen = sample_screen();
     let outline = planner.outline("type hello", &screen);
@@ -1318,7 +1320,9 @@ fn multi_provider_planner_falls_back_on_primary_network_failure() {
     ]);
     let primary = ProviderTarget::new(Provider::Gemini, "gemini-4-helium", ApiKey::new("k1"));
     let backup = ProviderTarget::new(Provider::Groq, "llama-3.3-70b-versatile", ApiKey::new("k2"));
-    let mut planner = MultiProviderPlanner::new(conn, primary, Some(backup)).expect("planner");
+    let mut planner = MultiProviderPlanner::new(conn, primary, Some(backup))
+        .expect("planner")
+        .with_prefer_fastest_text(false);
 
     let screen = sample_screen();
     let outline = planner.outline("open file", &screen);
@@ -1416,7 +1420,7 @@ fn multi_provider_planner_fast_fail_timeout_and_attempt_summary() {
     use crate::connector::{PRIMARY_TIMEOUT_WITH_BACKUP, SINGLE_PROVIDER_TIMEOUT};
     use std::time::Duration;
 
-    // Verify configured default timeouts: 15s with backup, 30s single-provider.
+    // Verify configured default timeouts: 8s with backup, 30s single-provider.
     let dummy_conn = connector_for(&[]);
     let p_single = MultiProviderPlanner::new(
         dummy_conn.clone(),
@@ -1437,7 +1441,7 @@ fn multi_provider_planner_fast_fail_timeout_and_attempt_summary() {
         )),
     )
     .expect("backup planner");
-    assert_eq!(p_with_backup.primary_timeout(), Duration::from_secs(15));
+    assert_eq!(p_with_backup.primary_timeout(), Duration::from_secs(8));
     assert_eq!(p_with_backup.primary_timeout(), PRIMARY_TIMEOUT_WITH_BACKUP);
     assert_eq!(p_with_backup.backup_timeout(), SINGLE_PROVIDER_TIMEOUT);
 
@@ -1477,7 +1481,8 @@ fn multi_provider_planner_fast_fail_timeout_and_attempt_summary() {
         Duration::from_millis(150),
         Duration::from_secs(5),
     )
-    .expect("timeout planner");
+    .expect("timeout planner")
+    .with_prefer_fastest_text(false);
 
     let screen = sample_screen();
     let turn = Turn {
@@ -1651,7 +1656,8 @@ fn multi_step_failover_on_model_unavailable_does_not_duplicate_actions() {
             ApiKey::new("k2"),
         )),
     )
-    .expect("planner");
+    .expect("planner")
+    .with_prefer_fastest_text(false);
 
     struct CountingBackend {
         screen: Snapshot,
@@ -1775,4 +1781,339 @@ fn parse_action_normalizes_safe_quirks_and_last_result_is_highlighted() {
     assert!(msg.contains("LAST RESULT: NO CHANGE: click button \"Next\" in app.exe"));
     assert!(msg.contains("OK: step 1"));
     assert!(msg.contains("OK: step 2"));
+}
+
+#[test]
+fn http_503_failover_and_circuit_breaker_skips_cooling_down_targets() {
+    let srv_gemini = MockServer::start(vec![MockResponse::json(
+        503,
+        "Service Unavailable",
+        json!({ "error": { "message": "model overloaded" } }),
+    )]);
+    let srv_groq = MockServer::start(vec![
+        MockResponse::json(
+            200,
+            "OK",
+            json!({
+                "choices": [{
+                    "message": {
+                        "tool_calls": [{ "function": { "name": "click", "arguments": "{\"element\":1}" } }]
+                    }
+                }]
+            }),
+        ),
+        MockResponse::json(
+            200,
+            "OK",
+            json!({
+                "choices": [{
+                    "message": {
+                        "tool_calls": [{ "function": { "name": "finish", "arguments": "{\"success\":true,\"summary\":\"fast\"}" } }]
+                    }
+                }]
+            }),
+        ),
+    ]);
+
+    let conn = connector_for(&[
+        (Provider::Gemini, srv_gemini.base_url.clone()),
+        (Provider::Groq, srv_groq.base_url.clone()),
+    ]);
+    // Verify 500/502/503/504/529 map to ServiceUnavailable via 503 on step 1.
+    let mut planner = MultiProviderPlanner::new(
+        conn.clone(),
+        ProviderTarget::new(Provider::Gemini, "gemini-4-helium", ApiKey::new("k1")),
+        Some(ProviderTarget::new(
+            Provider::Groq,
+            "openai/gpt-oss-120b",
+            ApiKey::new("k2"),
+        )),
+    )
+    .expect("planner")
+    .with_prefer_fastest_text(false);
+
+    let screen = sample_screen();
+    let turn = Turn {
+        goal: "click button",
+        mode: Mode::Drive,
+        outline: &[],
+        log: &[],
+        screen: &screen,
+        image: None,
+    };
+
+    // Turn 1: Gemini returns 503 -> fails over immediately to Groq AND opens Gemini breaker.
+    let a1 = planner.next_action(&turn).expect("503 failover ok");
+    assert_eq!(
+        a1,
+        Action::Click {
+            element: 1,
+            right: false,
+            double: false
+        }
+    );
+    let s1 = planner.last_attempt_summary().unwrap();
+    assert!(s1.contains("gemini/gemini-4-helium 503"), "got: {s1}");
+    assert!(s1.contains("groq/openai/gpt-oss-120b ok"), "got: {s1}");
+    assert!(conn
+        .circuit_breaker()
+        .is_open(Provider::Gemini, "gemini-4-helium"));
+
+    // Turn 2: Gemini MUST be skipped immediately (0 ms) with zero new HTTP request sent.
+    let a2 = planner.next_action(&turn).expect("cooldown skip ok");
+    assert_eq!(
+        a2,
+        Action::Finish {
+            success: true,
+            summary: "fast".into()
+        }
+    );
+    let s2 = planner.last_attempt_summary().unwrap();
+    assert!(
+        s2.contains("gemini/gemini-4-helium skipped(cd"),
+        "got: {s2}"
+    );
+    assert_eq!(srv_gemini.take_requests().len(), 1);
+    assert_eq!(srv_groq.take_requests().len(), 2);
+
+    // Also verify all 500/502/504/529 statuses classify as ServiceUnavailable.
+    for (status, reason) in [
+        (500, "Internal Server Error"),
+        (502, "Bad Gateway"),
+        (504, "Gateway Timeout"),
+        (529, "Overloaded"),
+    ] {
+        let srv = MockServer::start(vec![MockResponse::json(
+            status,
+            reason,
+            json!({ "error": { "message": reason } }),
+        )]);
+        let c = connector_for(&[(Provider::Gemini, srv.base_url.clone())]);
+        let err = rt()
+            .block_on(c.chat_once(Provider::Gemini, "gemini-4-helium", &ApiKey::new("k"), "hi"))
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ConnectorError::ServiceUnavailable {
+                    provider: Provider::Gemini,
+                    status: s,
+                    ..
+                } if s == status
+            ),
+            "expected ServiceUnavailable({status}), got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn short_retry_after_parser_and_single_retry_succeeds() {
+    use crate::providers::parse_retry_after_duration;
+    use std::time::Duration;
+
+    assert_eq!(
+        parse_retry_after_duration(Some("2"), ""),
+        Some(Duration::from_secs(2))
+    );
+    assert_eq!(
+        parse_retry_after_duration(Some("1.5"), ""),
+        Some(Duration::from_millis(1500))
+    );
+    assert_eq!(
+        parse_retry_after_duration(
+            None,
+            "Rate limit reached on tokens per min (TPM). Please try again in 1.7025s."
+        ),
+        Some(Duration::from_millis(1703))
+    );
+    assert_eq!(
+        parse_retry_after_duration(None, "Please try again in 250ms"),
+        Some(Duration::from_millis(250))
+    );
+    assert_eq!(parse_retry_after_duration(None, "quota exceeded"), None);
+
+    // End-to-end: single candidate returns 429 "try again in 120ms", planner sleeps and retries once.
+    let srv_groq = MockServer::start(vec![
+        MockResponse::json(
+            429,
+            "Too Many Requests",
+            json!({
+                "error": {
+                    "message": "Rate limit reached. Please try again in 120ms."
+                }
+            }),
+        ),
+        MockResponse::json(
+            200,
+            "OK",
+            json!({
+                "choices": [{
+                    "message": {
+                        "tool_calls": [{ "function": { "name": "list_windows", "arguments": "{}" } }]
+                    }
+                }]
+            }),
+        ),
+    ]);
+    let conn = connector_for(&[(Provider::Groq, srv_groq.base_url.clone())]);
+    let mut planner = MultiProviderPlanner::new(
+        conn,
+        ProviderTarget::new(Provider::Groq, "openai/gpt-oss-120b", ApiKey::new("k")),
+        None,
+    )
+    .expect("planner");
+
+    let screen = sample_screen();
+    let turn = Turn {
+        goal: "list windows",
+        mode: Mode::Drive,
+        outline: &[],
+        log: &[],
+        screen: &screen,
+        image: None,
+    };
+    let action = planner
+        .next_action(&turn)
+        .expect("short Retry-After retry succeeds");
+    assert_eq!(action, Action::ListWindows);
+    let summary = planner.last_attempt_summary().unwrap();
+    assert!(summary.contains("retry_wait 120ms"), "got: {summary}");
+    assert_eq!(srv_groq.take_requests().len(), 2);
+}
+
+#[test]
+fn fast_text_routing_and_vision_safe_fallback_never_send_image_array_to_text_only_model() {
+    use crate::providers::SCREENSHOT_OMITTED_NOTE;
+    use crate::types::ModelInfo;
+
+    let srv_gemini = MockServer::start(vec![
+        // Vision turn: primary gemini-4-helium returns 503 -> tries gemini-4-hydrogen (vision)
+        MockResponse::json(
+            503,
+            "Service Unavailable",
+            json!({ "error": { "message": "overloaded" } }),
+        ),
+        // Vision turn: gemini-4-hydrogen returns 429 -> must fall back to text-only Groq as STRING
+        MockResponse::json(
+            429,
+            "Too Many Requests",
+            json!({ "error": { "message": "quota hit" } }),
+        ),
+    ]);
+    let srv_groq = MockServer::start(vec![
+        // Text-only turn: Groq MUST run first (prefer_fastest_text default ON)
+        MockResponse::json(
+            200,
+            "OK",
+            json!({
+                "choices": [{
+                    "message": {
+                        "tool_calls": [{ "function": { "name": "click", "arguments": "{\"element\":1}" } }]
+                    }
+                }]
+            }),
+        ),
+        // Vision fallback turn: Groq text-only MUST receive string content + omitted note!
+        MockResponse::json(
+            200,
+            "OK",
+            json!({
+                "choices": [{
+                    "message": {
+                        "tool_calls": [{ "function": { "name": "ask_user", "arguments": "{\"question\":\"Where is the button?\"}" } }]
+                    }
+                }]
+            }),
+        ),
+    ]);
+
+    let conn = connector_for(&[
+        (Provider::Gemini, srv_gemini.base_url.clone()),
+        (Provider::Groq, srv_groq.base_url.clone()),
+    ]);
+    let gemini_target = ProviderTarget::new(Provider::Gemini, "gemini-4-helium", ApiKey::new("k1"))
+        .with_supports_vision(true)
+        .with_fallback_models(vec![
+            ModelInfo {
+                id: "gemini-4-helium".into(),
+                display_name: "Gemini 4 Helium".into(),
+                supports_vision: true,
+                context_window: None,
+            },
+            ModelInfo {
+                id: "gemini-4-hydrogen".into(),
+                display_name: "Gemini 4 Hydrogen".into(),
+                supports_vision: true,
+                context_window: None,
+            },
+        ]);
+    let groq_target = ProviderTarget::new(Provider::Groq, "openai/gpt-oss-120b", ApiKey::new("k2"))
+        .with_supports_vision(false);
+
+    let mut planner =
+        MultiProviderPlanner::new(conn, gemini_target, Some(groq_target)).expect("planner");
+    let screen = sample_screen();
+
+    // 1) Text-only turn routes to Groq FIRST (~500 ms) without hitting Gemini.
+    let text_turn = Turn {
+        goal: "click button",
+        mode: Mode::Drive,
+        outline: &[],
+        log: &[],
+        screen: &screen,
+        image: None,
+    };
+    assert_eq!(
+        planner.next_action(&text_turn).unwrap(),
+        Action::Click {
+            element: 1,
+            right: false,
+            double: false
+        }
+    );
+    assert!(planner
+        .last_attempt_summary()
+        .unwrap()
+        .starts_with("groq/openai/gpt-oss-120b ok"));
+
+    // 2) Vision turn tries BOTH Gemini vision models BEFORE falling back to text-only Groq.
+    let fake_png = [137u8, 80, 78, 71, 13, 10, 26, 10];
+    let vision_turn = Turn {
+        goal: "click center",
+        mode: Mode::Drive,
+        outline: &[],
+        log: &[],
+        screen: &screen,
+        image: Some(&fake_png),
+    };
+    assert_eq!(
+        planner.next_action(&vision_turn).unwrap(),
+        Action::AskUser {
+            question: "Where is the button?".into()
+        }
+    );
+    let summary = planner.last_attempt_summary().unwrap();
+    assert!(
+        summary.contains("gemini/gemini-4-helium 503"),
+        "got: {summary}"
+    );
+    assert!(
+        summary.contains("gemini/gemini-4-hydrogen 429"),
+        "got: {summary}"
+    );
+    assert!(
+        summary.contains("groq/openai/gpt-oss-120b ok(text-only)"),
+        "got: {summary}"
+    );
+
+    // Inspect exact Groq request body: messages[1].content MUST be a JSON string (never an array!).
+    let groq_reqs = srv_groq.take_requests();
+    assert_eq!(groq_reqs.len(), 2);
+    let body: Value = serde_json::from_str(&groq_reqs[1].body).expect("valid json");
+    let content = &body["messages"][1]["content"];
+    assert!(
+        content.is_string(),
+        "text-only Groq received non-string content: {content}"
+    );
+    assert!(content.as_str().unwrap().contains(SCREENSHOT_OMITTED_NOTE));
 }

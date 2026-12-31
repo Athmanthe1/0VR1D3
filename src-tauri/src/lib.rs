@@ -53,6 +53,7 @@ pub struct AppConfigSnapshot {
     pub active_provider: Provider,
     pub planner_models: HashMap<Provider, String>,
     pub vision_models: HashMap<Provider, String>,
+    pub prefer_fastest_text: bool,
     pub key_status: HashMap<Provider, bool>,
     pub secret_backend: String,
 }
@@ -62,6 +63,8 @@ struct SessionPrefs {
     active_provider: Provider,
     planner_models: HashMap<Provider, String>,
     vision_models: HashMap<Provider, String>,
+    live_models: HashMap<Provider, Vec<ModelInfo>>,
+    prefer_fastest_text: bool,
 }
 
 impl Default for SessionPrefs {
@@ -71,6 +74,8 @@ impl Default for SessionPrefs {
             active_provider: Provider::Gemini,
             planner_models: HashMap::new(),
             vision_models: HashMap::new(),
+            live_models: HashMap::new(),
+            prefer_fastest_text: true,
         }
     }
 }
@@ -174,6 +179,7 @@ impl AppState {
             active_provider: prefs.active_provider,
             planner_models: prefs.planner_models.clone(),
             vision_models: prefs.vision_models.clone(),
+            prefer_fastest_text: prefs.prefer_fastest_text,
             key_status,
             secret_backend: self.secrets.backend_label().to_string(),
         })
@@ -266,6 +272,23 @@ fn set_active_models(
 }
 
 #[tauri::command]
+fn set_prefer_fastest_text(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    prefer: bool,
+) -> Result<(), String> {
+    {
+        let mut prefs = state
+            .prefs
+            .lock()
+            .map_err(|_| "application state lock poisoned".to_string())?;
+        prefs.prefer_fastest_text = prefer;
+    }
+    emit_state(&app, &state);
+    Ok(())
+}
+
+#[tauri::command]
 fn save_api_key(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -296,6 +319,7 @@ fn delete_api_key(
             .map_err(|_| "application state lock poisoned".to_string())?;
         prefs.planner_models.remove(&provider);
         prefs.vision_models.remove(&provider);
+        prefs.live_models.remove(&provider);
     }
     emit_state(&app, &state);
     Ok(())
@@ -320,11 +344,15 @@ async fn list_provider_models(
     provider: Provider,
 ) -> Result<Vec<ModelInfo>, String> {
     let key = state.read_key(provider)?;
-    state
+    let models = state
         .connector
         .list_models(provider, &key)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    if let Ok(mut prefs) = state.prefs.lock() {
+        prefs.live_models.insert(provider, models.clone());
+    }
+    Ok(models)
 }
 
 #[tauri::command]
@@ -689,7 +717,13 @@ impl Human for TauriHuman {
         if !global_safety().is_paused() {
             return;
         }
-        self.emit("paused", "Paused — physical input detected", true);
+        let reason = global_safety().pause_reason_string();
+        eprintln!("[0VR1D3] [PAUSED] {reason}");
+        self.emit(
+            "paused",
+            &format!("Paused — physical input detected ({reason})"),
+            true,
+        );
         while global_safety().is_paused() && !global_safety().is_cancelled() {
             thread::sleep(Duration::from_millis(50));
         }
@@ -721,7 +755,14 @@ fn start_task(
     }
     // Step 7 keeps all four modes wired through exec-core safety gates and real multi-provider planning.
 
-    let (primary_provider, primary_model, primary_vision, backup_info) = {
+    let (
+        primary_provider,
+        primary_model,
+        primary_vision,
+        primary_fallbacks,
+        prefer_fastest_text,
+        backup_info,
+    ) = {
         let prefs = state
             .prefs
             .lock()
@@ -738,6 +779,12 @@ fn start_task(
             );
         }
         let vision = prefs.vision_models.get(&provider).cloned();
+        let fallbacks = prefs
+            .live_models
+            .get(&provider)
+            .cloned()
+            .unwrap_or_default();
+        let prefer_fast = prefs.prefer_fastest_text;
         let backup = Provider::ALL
             .iter()
             .copied()
@@ -745,19 +792,24 @@ fn start_task(
             .and_then(|bp| {
                 let bm = prefs.planner_models.get(&bp)?.clone();
                 let bv = prefs.vision_models.get(&bp).cloned();
+                let bf = prefs.live_models.get(&bp).cloned().unwrap_or_default();
                 let bk = state.read_key(bp).ok()?;
-                Some((bp, bm, bv, bk))
+                Some((bp, bm, bv, bf, bk))
             });
-        (provider, model, vision, backup)
+        (provider, model, vision, fallbacks, prefer_fast, backup)
     };
 
     let primary_key = state.read_key(primary_provider)?;
     let primary_label = format!("{}/{}", primary_provider.as_str(), primary_model);
     let primary_target = ProviderTarget::new(primary_provider, primary_model, primary_key)
-        .with_vision_model(primary_vision);
+        .with_vision_model(primary_vision)
+        .with_fallback_models(primary_fallbacks);
 
-    let backup_target =
-        backup_info.map(|(bp, bm, bv, bk)| ProviderTarget::new(bp, bm, bk).with_vision_model(bv));
+    let backup_target = backup_info.map(|(bp, bm, bv, bf, bk)| {
+        ProviderTarget::new(bp, bm, bk)
+            .with_vision_model(bv)
+            .with_fallback_models(bf)
+    });
 
     // Read raw secret values strictly to scrub accidental echoes before writing history.jsonl.
     let mut secret_scrub_bufs = Vec::new();
@@ -817,7 +869,9 @@ fn start_task(
 
             let mut planner =
                 match MultiProviderPlanner::new(connector, primary_target, backup_target) {
-                    Ok(p) => p,
+                    Ok(p) => p
+                        .with_prefer_fastest_text(prefer_fastest_text)
+                        .with_cancel_check(Arc::new(|| global_safety().is_cancelled())),
                     Err(e) => {
                         let reason = e.to_string();
                         human.active_step = "Planner runtime failed".into();
@@ -1257,6 +1311,7 @@ pub fn run() {
             set_active_mode,
             set_active_provider,
             set_active_models,
+            set_prefer_fastest_text,
             save_api_key,
             has_api_key,
             delete_api_key,

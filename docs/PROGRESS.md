@@ -420,3 +420,32 @@ M6 (`m6_paint_test.exe`) passed on Windows. Fixed the three exact Win32 issues s
 ### Open Issues / Next Milestone
 - Windows MSVC compilation and live 10-task `m7_planner_bench.exe` testing (target: `>= 8 / 10` everyday tasks passing) plus verifying `ovr1d3.exe` live orb HUD, `ask_user`, and `history.jsonl` await push + CI artifact run on Windows.
 - Next milestone after Step 7 passes on Windows: **Step 8** — Push-to-talk (Groq Whisper + Gemini fallback) & Windows TTS.
+
+### Step 7 Windows Bug Fixes (M7 `m7.log` + Gmail Compose Follow-Up)
+First Windows M7 run scored `4/10` (with real WhatsApp navigation working) and surfaced 5 exact root causes fixed here:
+1. **Fix 1 — Eliminated AFK false-alarm `[PAUSED]` (`safety_state.rs`, `hooks.rs`, `input_drive.rs`, `backend.rs`, `lib.rs`):**
+   - Initialized mouse anchor from `GetCursorPos()` on `start_new_task(true)` and `resume()` (never `(0, 0)`).
+   - Synced anchor + last cursor on injected `WM_MOUSEMOVE` / `LeftDown` / `LeftUp` so post-`SendInput` OS `WM_MOUSEMOVE` events never measure a fake jump back to the old anchor.
+   - Added a `350 ms` `WM_MOUSEMOVE` grace window (`MOUSE_MOVE_GRACE_MS = 350`) after `open_app`, `open_url`, `focus_window`, `move_mouse_smooth`, `click_at`, and `scroll_wheel` (still honoring `Esc ×2`, button clicks, wheel, and non-`Esc` keys immediately).
+   - Ignored zero-delta `WM_MOUSEMOVE` events and required cumulative physical movement `> 36 px` within a `300 ms` sliding window (`MOUSE_MOVE_PAUSE_THRESHOLD_PX = 36`, `MOUSE_MOVE_WINDOW_MS = 300`).
+   - Ignored `VK_PACKET` (`0xE7`) in `WH_KEYBOARD_LL` and `SafetyState`, added `WM_MOUSEHWHEEL` + exact button/wheel message codes, confirmed zero untagged `SendInput`/`keybd_event`/`mouse_event` calls anywhere, and recorded lock-free diagnostic pause triggers (`mouse_move dx=.. dy=.. cum=..px`, `mouse_btn msg=0x..`, `key vk=0x..`) logged whenever `[PAUSED]` fires.
+2. **Fix 2 — Provider circuit breaker, fast text routing & HTTP 5xx / `Retry-After` (`crates/planner`, `src-tauri`, `src/`):**
+   - Classified HTTP `500/502/503/504/529` as `ConnectorError::ServiceUnavailable` failover errors.
+   - Added shared per-`(provider, model)` `CircuitBreaker` (`90s` default cooldown, or parsed `Retry-After` capped at `300s`) skipping cooling-down targets in `0 ms`, and dropped `PRIMARY_TIMEOUT_WITH_BACKUP` to `8s` when another healthy candidate remains (`30s` on last/only candidate).
+   - Added dynamic live multi-model fallback chains per provider (`with_fallback_models`, up to 4 per provider, zero hard-coded IDs) and `prefer_fastest_text` (default ON when Groq + Gemini are both configured: Groq first for text turns, Gemini first for vision turns) with a toggle in `SettingsWindow.tsx`.
+   - Added `parse_retry_after_duration` parsing numeric/float `Retry-After` headers and `"try again in X.Xs"` / `"Xms"` error phrases, sleeping (checking cancel every `100 ms`) and retrying once when all candidates are rate-limited with `<= 5s`.
+3. **Fix 3 — Vision-safe fallback (`crates/planner` — Task 9 crash):**
+   - Tracked `supports_vision` on `ProviderTarget` (inferred from live `ModelInfo` or model ID), routed `turn.image.is_some()` turns across all `supports_vision == true` candidates first, and added defense-in-depth in `OpenAiCompatBackend` (and `GeminiBackend`) so text-only models always receive plain string content with `SCREENSHOT_OMITTED_NOTE` (never multimodal arrays).
+4. **Fix 4 — Tasks 4, 8, and 10 reliability (`uia_worker.rs`, `model.rs`, `backend.rs`, `examples/m7_planner_bench.rs`):**
+   - Strengthened `focus_hwnd` using safe Win32 activation (`AllowSetForegroundWindow` + RAII `AttachThreadInput` + `BringWindowToTop` + `ShowWindow` + `SetForegroundWindow` + non-topmost `SetWindowPos` toggle fallback + `500 ms` foreground confirmation poll; zero untagged input) and returned `focused window {n}: {title} ({app})`.
+   - Added `is_url_handoff_ready` and waited up to `4s` after `open_url` launches/switches to a browser window so the planner sees updated titles like `"Example Domain"` immediately.
+   - Pre-locked Task 4 (`DryRun`) onto an open non-blocked window (preferring/launching Notepad), added `flush_stdin_buffer()` (`FlushConsoleInputBuffer` via `Win32_System_Console`) before CLI approval/ask/resume prompts, and passed live `Vec<ModelInfo>` fallback chains + cancel callback in `m7_planner_bench.rs`.
+   - Fixed a proactive `#[cfg(windows)]` borrow-move catch in `m7_planner_bench.rs` (`models.clone()` inside `models.iter()` loop).
+
+#### Verification Summary (Linux Host — Fedora 45)
+- `cargo fmt --all -- --check`: **PASS** (exit 0)
+- `cargo clippy --workspace --all-targets -- -D warnings`: **PASS** (`No issues found`)
+- `cargo test --workspace`: **PASS** (`75 passed (9 suites, 0.79s)`)
+  - Added 6 unit tests: 3 in `safety_state.rs` (injected move anchor update & zero-delta ignore, 36px/300ms sliding window, 350ms grace window preserving clicks/keys/`Esc ×2`, pause reason diagnostics) + 3 in `planner/src/tests.rs` (HTTP 500/502/503/504/529 + circuit breaker cooldown skip, short `Retry-After` parser + single retry, fast text routing + vision-safe string fallback) + URL handoff assertions in `model.rs`.
+- `npx tsc --noEmit`: **PASS** (`No errors found`)
+- `npm run build`: **PASS** (`vite v8.4.6` built in `214ms`; `dist/assets/index-CC8SPUZw.js 369.03 kB`)

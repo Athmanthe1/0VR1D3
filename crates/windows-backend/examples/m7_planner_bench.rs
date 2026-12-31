@@ -24,8 +24,8 @@ mod bench {
     use std::io::{self, BufRead, Write};
     use std::time::{Duration, Instant};
     use windows_backend::{
-        default_store, enable_per_monitor_dpi_aware, global_safety, list_desktop_windows,
-        start_input_hooks, wait_until_start_keys_released, WindowsBackend,
+        default_store, enable_per_monitor_dpi_aware, flush_stdin_buffer, global_safety,
+        list_desktop_windows, start_input_hooks, wait_until_start_keys_released, WindowsBackend,
     };
 
     struct BenchTask {
@@ -140,6 +140,7 @@ mod bench {
 
     impl Human for BenchHuman {
         fn approve(&mut self, what: &str, why: &str) -> bool {
+            flush_stdin_buffer();
             println!("  [APPROVAL REQUIRED] {what}");
             println!("  Reason: {why}");
             print!("  Approve physically? Type 'y' + Enter (anything else declines): ");
@@ -152,6 +153,7 @@ mod bench {
         }
 
         fn ask(&mut self, question: &str) -> Option<String> {
+            flush_stdin_buffer();
             println!("  [QUESTION] {question}");
             print!("  Reply (blank cancels): ");
             let _ = io::stdout().flush();
@@ -173,8 +175,10 @@ mod bench {
             if !global_safety().is_paused() {
                 return;
             }
+            let reason = global_safety().pause_reason_string();
+            flush_stdin_buffer();
             println!(
-                "  [PAUSED] Physical input detected. Press Enter to resume (or Esc x2 to stop)..."
+                "  [PAUSED] Physical input detected ({reason}). Press Enter to resume (or Esc x2 to stop)..."
             );
             let mut buf = String::new();
             let _ = io::stdin().lock().read_line(&mut buf);
@@ -287,7 +291,9 @@ mod bench {
                     );
                     return Some(
                         ProviderTarget::new(provider, candidate.id.clone(), api_key)
-                            .with_vision_model(vision_model),
+                            .with_supports_vision(candidate.supports_vision)
+                            .with_vision_model(vision_model)
+                            .with_fallback_models(models.clone()),
                     );
                 }
                 Err(ConnectorError::ModelUnavailable { message, .. }) => {
@@ -345,6 +351,28 @@ mod bench {
                         || w.title.to_ascii_lowercase().contains(&q))
             })
             .map(|w| w.hwnd)
+    }
+
+    fn ensure_dry_run_target_hwnd(cfg: &PolicyConfig) -> Option<isize> {
+        if let Some(hwnd) = find_pre_target_hwnd("notepad") {
+            return Some(hwnd);
+        }
+        if let Ok(windows) = list_desktop_windows() {
+            if let Some(win) = windows.into_iter().find(|w| {
+                !w.own_window && !w.elevated && !windows_backend::model::is_window_blocked(w, cfg)
+            }) {
+                return Some(win.hwnd);
+            }
+        }
+        let _ = windows_backend::shell_apps::open_app_by_name("notepad");
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(200));
+            if let Some(hwnd) = find_pre_target_hwnd("notepad") {
+                return Some(hwnd);
+            }
+        }
+        None
     }
 
     pub fn run() {
@@ -433,7 +461,9 @@ mod bench {
             let mut planner =
                 match MultiProviderPlanner::new(connector.clone(), primary.clone(), backup.clone())
                 {
-                    Ok(p) => p,
+                    Ok(p) => {
+                        p.with_cancel_check(std::sync::Arc::new(|| global_safety().is_cancelled()))
+                    }
                     Err(e) => {
                         results.push(BenchResult {
                             id: task.id,
@@ -459,6 +489,11 @@ mod bench {
             if let Some(pre) = task.pre_target {
                 if let Some(hwnd) = find_pre_target_hwnd(pre) {
                     println!("  Pre-target locked: {pre} (HWND={hwnd:#x})");
+                    backend.set_target_hwnd(hwnd);
+                }
+            } else if task.id == 4 {
+                if let Some(hwnd) = ensure_dry_run_target_hwnd(&cfg) {
+                    println!("  Pre-target locked for DryRun: HWND={hwnd:#x}");
                     backend.set_target_hwnd(hwnd);
                 }
             }

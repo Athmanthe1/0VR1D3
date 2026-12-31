@@ -7,25 +7,37 @@
 
 use crate::safety_state::{
     global_safety, is_physical_keyboard_event, is_physical_mouse_event, MouseEventKind,
+    VK_PACKET_CODE,
 };
 use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
-use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, GetMessageW, PeekMessageW, PostThreadMessageW,
+    CallNextHookEx, DispatchMessageW, GetCursorPos, GetMessageW, PeekMessageW, PostThreadMessageW,
     SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, HC_ACTION, KBDLLHOOKSTRUCT,
     LLKHF_INJECTED, LLKHF_LOWER_IL_INJECTED, LLMHF_INJECTED, LLMHF_LOWER_IL_INJECTED, MSG,
     MSLLHOOKSTRUCT, PM_NOREMOVE, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN,
-    WM_SYSKEYDOWN,
+    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT,
+    WM_RBUTTONDOWN, WM_SYSKEYDOWN,
 };
 
 #[inline]
 pub fn tick_ms() -> u64 {
     unsafe { GetTickCount64() }
+}
+
+/// Read the current physical cursor position in virtual-desktop coordinates.
+#[inline]
+pub fn cursor_pos() -> Option<(i32, i32)> {
+    let mut pt = POINT::default();
+    if unsafe { GetCursorPos(&mut pt) }.is_ok() {
+        Some((pt.x, pt.y))
+    } else {
+        None
+    }
 }
 
 unsafe extern "system" fn keyboard_hook_proc(
@@ -43,13 +55,16 @@ unsafe extern "system" fn keyboard_hook_proc(
         let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
         if is_down {
             let kb = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
-            let physical = is_physical_keyboard_event(
-                kb.flags.0,
-                LLKHF_INJECTED.0,
-                LLKHF_LOWER_IL_INJECTED.0,
-                kb.dwExtraInfo,
-            );
-            global_safety().on_key_event(kb.vkCode, true, physical, tick_ms());
+            // Ignore VK_PACKET (0xE7) IME/Unicode synthetic packets unconditionally.
+            if kb.vkCode != VK_PACKET_CODE {
+                let physical = is_physical_keyboard_event(
+                    kb.flags.0,
+                    LLKHF_INJECTED.0,
+                    LLKHF_LOWER_IL_INJECTED.0,
+                    kb.dwExtraInfo,
+                );
+                global_safety().on_key_event(kb.vkCode, true, physical, tick_ms());
+            }
         }
     }
     unsafe { CallNextHookEx(None, ncode, wparam, lparam) }
@@ -64,8 +79,11 @@ unsafe extern "system" fn mouse_hook_proc(ncode: i32, wparam: WPARAM, lparam: LP
         let kind = match wparam.0 as u32 {
             WM_LBUTTONDOWN => MouseEventKind::LeftDown,
             WM_LBUTTONUP => MouseEventKind::LeftUp,
+            WM_RBUTTONDOWN => MouseEventKind::RightDown,
+            WM_MBUTTONDOWN => MouseEventKind::MiddleDown,
+            WM_MOUSEWHEEL => MouseEventKind::Wheel,
+            WM_MOUSEHWHEEL => MouseEventKind::HWheel,
             WM_MOUSEMOVE => MouseEventKind::Move,
-            WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_MOUSEWHEEL => MouseEventKind::Other,
             _ => return unsafe { CallNextHookEx(None, ncode, wparam, lparam) },
         };
         let physical = is_physical_mouse_event(

@@ -18,7 +18,7 @@ use crate::model::{
     target_closed_snapshot, WindowInfo, GUIDE_WAIT_MAX_MS, POLL_INTERVAL_MS, WAIT_FOR_MAX_SECS,
 };
 #[cfg(windows)]
-use crate::model::{is_browser_app, window_matches_app_query};
+use crate::model::{is_browser_app, is_url_handoff_ready, window_matches_app_query};
 use exec_core::engine::Backend;
 use exec_core::policy::Config as PolicyConfig;
 #[cfg(any(windows, test))]
@@ -92,6 +92,22 @@ pub fn start_input_hooks() -> Result<InputHookHandle, String> {
 pub fn wait_until_start_keys_released() {
     #[cfg(windows)]
     crate::input_drive::wait_start_keys_released();
+}
+
+/// Flush any buffered console keystrokes before interactive CLI approval prompts
+/// so stray newlines never auto-decline (no-op on non-Windows hosts or redirected pipes).
+pub fn flush_stdin_buffer() {
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::Console::{
+            FlushConsoleInputBuffer, GetStdHandle, STD_INPUT_HANDLE,
+        };
+        if let Ok(handle) = unsafe { GetStdHandle(STD_INPUT_HANDLE) } {
+            if !handle.is_invalid() {
+                let _ = unsafe { FlushConsoleInputBuffer(handle) };
+            }
+        }
+    }
 }
 
 /// Capture the currently focused external (non-0VR1D3) top-level HWND before showing
@@ -292,7 +308,11 @@ impl WindowsBackend {
                 self.last_capture = None;
             }
             self.target_hwnd = Some(win.hwnd);
-            Ok(format!("focused {} ({})", win.index, win.app))
+            crate::safety_state::global_safety().mark_mouse_grace();
+            Ok(format!(
+                "focused window {}: {} ({})",
+                win.index, win.title, win.app
+            ))
         }
         #[cfg(not(windows))]
         {
@@ -686,6 +706,7 @@ impl WindowsBackend {
                     self.target_hwnd = Some(new_match.hwnd);
                     self.last_capture = None;
                     let _ = crate::uia_worker::focus_hwnd(new_match.hwnd);
+                    crate::safety_state::global_safety().mark_mouse_grace();
                     return Outcome::Done(format!("opened {launched_name} ({})", new_match.app));
                 }
                 // 2) Otherwise accept any newly appeared eligible window.
@@ -697,6 +718,7 @@ impl WindowsBackend {
                     self.target_hwnd = Some(new_win.hwnd);
                     self.last_capture = None;
                     let _ = crate::uia_worker::focus_hwnd(new_win.hwnd);
+                    crate::safety_state::global_safety().mark_mouse_grace();
                     return Outcome::Done(format!("opened {launched_name} ({})", new_win.app));
                 }
                 // 3) If the app reused an existing window, switch target and bring it forward.
@@ -709,6 +731,7 @@ impl WindowsBackend {
                     self.target_hwnd = Some(existing.hwnd);
                     self.last_capture = None;
                     let _ = crate::uia_worker::focus_hwnd(existing.hwnd);
+                    crate::safety_state::global_safety().mark_mouse_grace();
                     return Outcome::Done(format!(
                         "switched to {launched_name} ({})",
                         existing.app
@@ -716,15 +739,40 @@ impl WindowsBackend {
                 }
             }
         }
+        crate::safety_state::global_safety().mark_mouse_grace();
         Outcome::Done(format!("launched {launched_name} (window not yet visible)"))
     }
 
     #[cfg(windows)]
+    fn wait_for_browser_url_handoff(
+        &mut self,
+        browser_hwnd: isize,
+        before_title: Option<&str>,
+        url: &str,
+        cancel: &AtomicBool,
+    ) -> WindowInfo {
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let mut latest = crate::uia_worker::window_info_for_hwnd(browser_hwnd, 1);
+        while Instant::now() < deadline {
+            if is_url_handoff_ready(&latest.title, before_title, url) {
+                return latest;
+            }
+            if !sleep_interruptible(Duration::from_millis(200), cancel) {
+                break;
+            }
+            latest = crate::uia_worker::window_info_for_hwnd(browser_hwnd, 1);
+        }
+        latest
+    }
+
+    #[cfg(windows)]
     fn perform_open_url(&mut self, url: &str, cancel: &AtomicBool) -> Outcome {
-        let before: std::collections::HashSet<isize> = crate::uia_worker::enumerate_windows()
-            .unwrap_or_default()
+        let before_windows = crate::uia_worker::enumerate_windows().unwrap_or_default();
+        let before: std::collections::HashSet<isize> =
+            before_windows.iter().map(|w| w.hwnd).collect();
+        let before_titles: std::collections::HashMap<isize, String> = before_windows
             .into_iter()
-            .map(|w| w.hwnd)
+            .map(|w| (w.hwnd, w.title))
             .collect();
         let before_fg = crate::uia_worker::capture_foreground_external_hwnd();
 
@@ -733,6 +781,7 @@ impl WindowsBackend {
         }
 
         let deadline = Instant::now() + Duration::from_secs(5);
+        let mut target_browser: Option<(isize, Option<String>)> = None;
         let mut last_windows = Vec::new();
         while Instant::now() < deadline {
             if !sleep_interruptible(Duration::from_millis(200), cancel) {
@@ -746,10 +795,8 @@ impl WindowsBackend {
                         && !before.contains(&w.hwnd)
                         && is_browser_app(&w.app)
                 }) {
-                    self.target_hwnd = Some(new_browser.hwnd);
-                    self.last_capture = None;
-                    let _ = crate::uia_worker::focus_hwnd(new_browser.hwnd);
-                    return Outcome::Done(format!("opened URL {url} in {}", new_browser.app));
+                    target_browser = Some((new_browser.hwnd, None));
+                    break;
                 }
                 // 2) Or the foreground window switched to a browser (reused tab/window).
                 if let Some(fg) = crate::uia_worker::capture_foreground_external_hwnd() {
@@ -759,26 +806,51 @@ impl WindowsBackend {
                             && !crate::model::is_window_blocked(&info, &self.policy)
                             && is_browser_app(&info.app)
                         {
-                            self.target_hwnd = Some(fg);
-                            self.last_capture = None;
-                            return Outcome::Done(format!("opened URL {url} in {}", info.app));
+                            let prev_title = before_titles.get(&fg).cloned();
+                            target_browser = Some((fg, prev_title));
+                            break;
                         }
                     }
+                }
+                // 3) Or an already-open browser window updated its title for this URL.
+                if let Some(updated) = windows.iter().find(|w| {
+                    !w.own_window
+                        && !crate::model::is_window_blocked(w, &self.policy)
+                        && is_browser_app(&w.app)
+                        && is_url_handoff_ready(
+                            &w.title,
+                            before_titles.get(&w.hwnd).map(String::as_str),
+                            url,
+                        )
+                }) {
+                    let prev_title = before_titles.get(&updated.hwnd).cloned();
+                    target_browser = Some((updated.hwnd, prev_title));
+                    break;
                 }
                 last_windows = windows;
             }
         }
-        // 3) Fallback: switch to any already-open browser window.
-        if let Some(browser) = last_windows.iter().find(|w| {
-            !w.own_window
-                && !crate::model::is_window_blocked(w, &self.policy)
-                && is_browser_app(&w.app)
-        }) {
-            self.target_hwnd = Some(browser.hwnd);
-            self.last_capture = None;
-            let _ = crate::uia_worker::focus_hwnd(browser.hwnd);
-            return Outcome::Done(format!("opened URL {url} in {}", browser.app));
+        if target_browser.is_none() {
+            if let Some(browser) = last_windows.iter().find(|w| {
+                !w.own_window
+                    && !crate::model::is_window_blocked(w, &self.policy)
+                    && is_browser_app(&w.app)
+            }) {
+                let prev_title = before_titles.get(&browser.hwnd).cloned();
+                target_browser = Some((browser.hwnd, prev_title));
+            }
         }
+
+        if let Some((hwnd, prev_title)) = target_browser {
+            self.target_hwnd = Some(hwnd);
+            self.last_capture = None;
+            let _ = crate::uia_worker::focus_hwnd(hwnd);
+            let info = self.wait_for_browser_url_handoff(hwnd, prev_title.as_deref(), url, cancel);
+            crate::safety_state::global_safety().mark_mouse_grace();
+            return Outcome::Done(format!("opened URL {url} in {} — {}", info.app, info.title));
+        }
+
+        crate::safety_state::global_safety().mark_mouse_grace();
         Outcome::Done(format!("opened URL {url}"))
     }
 

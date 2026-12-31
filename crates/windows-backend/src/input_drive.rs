@@ -355,6 +355,7 @@ pub fn move_mouse_smooth(
             thread::sleep(step_delay);
         }
     }
+    global_safety().mark_mouse_grace();
     Ok(())
 }
 
@@ -389,6 +390,7 @@ pub fn click_at(
             thread::sleep(Duration::from_millis(55));
         }
     }
+    global_safety().mark_mouse_grace();
     Ok(())
 }
 
@@ -411,7 +413,9 @@ pub fn scroll_wheel(
         Direction::Right => (MOUSEEVENTF_HWHEEL, notches as u32),
         Direction::Left => (MOUSEEVENTF_HWHEEL, (-notches) as u32),
     };
-    send_inputs(&[make_mouse_input(0, 0, delta, flag)])
+    send_inputs(&[make_mouse_input(0, 0, delta, flag)])?;
+    global_safety().mark_mouse_grace();
+    Ok(())
 }
 
 fn sleep_check_stop(total_ms: u64, cancel: &AtomicBool) -> Result<(), String> {

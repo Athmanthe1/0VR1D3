@@ -27,8 +27,9 @@ pub mod wgc_capture;
 
 pub use backend::{
     capture_foreground_external_hwnd, describe_window_hwnd, enable_per_monitor_dpi_aware,
-    focus_window_hwnd, get_window_rect, list_desktop_windows, set_window_exclude_from_capture,
-    start_input_hooks, wait_until_start_keys_released, InputHookHandle, WindowsBackend,
+    flush_stdin_buffer, focus_window_hwnd, get_window_rect, list_desktop_windows,
+    set_window_exclude_from_capture, start_input_hooks, wait_until_start_keys_released,
+    InputHookHandle, WindowsBackend,
 };
 pub use input_math::{
     classify_char_input, compute_scaled_dimensions, downscale_bgra_to_rgba, encode_rgba_png,
@@ -41,14 +42,16 @@ pub use input_math::{
 };
 pub use model::{
     compute_overlay_layout, filter_external_hwnd, finalize_snapshot, format_overlay_label,
-    format_window_list, is_browser_app, sanitize_element, scale_for_dpi, snapshot_contains_text,
-    snapshot_fingerprint, target_closed_snapshot, truncate_chars, window_matches_app_query,
-    OverlayLayout, VirtualDesktop, WindowInfo, MAX_ELEMENTS, MAX_NAME_CHARS, MAX_VALUE_CHARS,
+    format_window_list, is_browser_app, is_placeholder_browser_title, is_url_handoff_ready,
+    sanitize_element, scale_for_dpi, snapshot_contains_text, snapshot_fingerprint,
+    target_closed_snapshot, truncate_chars, url_host_hint, window_matches_app_query, OverlayLayout,
+    VirtualDesktop, WindowInfo, MAX_ELEMENTS, MAX_NAME_CHARS, MAX_VALUE_CHARS,
 };
 pub use safety_state::{
     global_safety, is_physical_keyboard_event, is_physical_mouse_event, monotonic_ms,
     rect_contains, MouseEventKind, PhysicalClickVerdict, SafetyState, APPROVAL_TIMEOUT_SECS,
-    DOUBLE_ESC_WINDOW_MS, MOUSE_PAUSE_DEADZONE_PX, OVR1D3_EXTRA_INFO, PHYSICAL_CLICK_WINDOW_MS,
-    VK_ESCAPE_CODE,
+    DOUBLE_ESC_WINDOW_MS, MOUSE_MOVE_GRACE_MS, MOUSE_MOVE_PAUSE_THRESHOLD_PX, MOUSE_MOVE_WINDOW_MS,
+    MOUSE_PAUSE_DEADZONE_PX, OVR1D3_EXTRA_INFO, PHYSICAL_CLICK_WINDOW_MS, VK_ESCAPE_CODE,
+    VK_PACKET_CODE,
 };
 pub use secret_store::{default_store, target_name, MemorySecretStore, SecretStore};

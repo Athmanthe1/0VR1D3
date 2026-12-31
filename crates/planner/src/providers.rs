@@ -19,12 +19,17 @@ pub(crate) struct ToolTurnResponse {
     pub raw_text: Option<String>,
 }
 
+/// Note appended when a screenshot turn must fall back to a text-only model.
+pub const SCREENSHOT_OMITTED_NOTE: &str =
+    "[Screenshot omitted: active backup model is text-only; rely on SCREEN controls or ask_user]";
+
 /// Request parameters for a single-tool-call turn.
 pub(crate) struct ToolRequest<'a> {
     pub system: &'a str,
     pub user_text: &'a str,
     pub mode: Mode,
     pub image_png: Option<&'a [u8]>,
+    pub allow_vision: bool,
     pub reminder: Option<&'a str>,
     pub timeout: Duration,
 }
@@ -62,8 +67,64 @@ fn ensure_non_empty_key(api_key: &ApiKey) -> Result<(), ConnectorError> {
     Ok(())
 }
 
-fn parse_retry_after(header: Option<&str>) -> Option<u64> {
-    header.and_then(|v| v.trim().parse::<u64>().ok())
+fn parse_duration_number_ms(text: &str) -> Option<u64> {
+    let trimmed = text.trim_start();
+    let num_end = trimmed
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .unwrap_or(trimmed.len());
+    if num_end == 0 {
+        return None;
+    }
+    let val: f64 = trimmed[..num_end].parse().ok()?;
+    if !val.is_finite() || val < 0.0 {
+        return None;
+    }
+    let unit = trimmed[num_end..]
+        .trim_start()
+        .split(|c: char| !c.is_ascii_alphabetic())
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let ms = match unit.as_str() {
+        "ms" | "msec" | "msecs" | "millisecond" | "milliseconds" => val,
+        "m" | "min" | "mins" | "minute" | "minutes" => val * 60_000.0,
+        "" | "s" | "sec" | "secs" | "second" | "seconds" => val * 1_000.0,
+        _ => val * 1_000.0,
+    };
+    Some(ms.ceil() as u64)
+}
+
+/// Parse a `Retry-After` HTTP header (integer or fractional seconds) or provider
+/// error text such as `"Please try again in 1.7025s"` into a [`Duration`].
+pub(crate) fn parse_retry_after_duration(header: Option<&str>, message: &str) -> Option<Duration> {
+    if let Some(h) = header {
+        if let Ok(secs) = h.trim().parse::<f64>() {
+            if secs.is_finite() && secs >= 0.0 {
+                return Some(Duration::from_millis((secs * 1_000.0).ceil() as u64));
+            }
+        }
+    }
+    let lower = message.to_ascii_lowercase();
+    for needle in ["try again in ", "retry in ", "retry after "] {
+        if let Some(pos) = lower.find(needle) {
+            let tail = &lower[pos + needle.len()..];
+            if let Some(ms) = parse_duration_number_ms(tail) {
+                return Some(Duration::from_millis(ms));
+            }
+        }
+    }
+    None
+}
+
+fn parse_retry_after(header: Option<&str>, message: &str) -> (Option<u64>, Option<u64>) {
+    match parse_retry_after_duration(header, message) {
+        Some(d) => {
+            let ms = d.as_millis() as u64;
+            let secs = ms.div_ceil(1_000);
+            (Some(secs), Some(ms))
+        }
+        None => (None, None),
+    }
 }
 
 fn extract_error_message(body: &str) -> String {
@@ -131,14 +192,23 @@ fn map_http_error(
                 message: format!("This model requires a paid tier on your API key ({message})"),
             };
         }
+        let (retry_after_secs, retry_after_ms) = parse_retry_after(retry_after, &message);
         return ConnectorError::RateLimited {
             provider,
-            retry_after_secs: parse_retry_after(retry_after),
+            retry_after_secs,
+            retry_after_ms,
             message,
         };
     }
     if status == StatusCode::NOT_FOUND {
         return ConnectorError::ModelUnavailable { provider, message };
+    }
+    if matches!(status.as_u16(), 500 | 502 | 503 | 504 | 529) {
+        return ConnectorError::ServiceUnavailable {
+            provider,
+            status: status.as_u16(),
+            message,
+        };
     }
     ConnectorError::BadResponse(format!("{provider} HTTP {}: {message}", status.as_u16()))
 }
@@ -429,6 +499,14 @@ fn openai_supports_vision(id: &str) -> bool {
         || lower.contains("gpt-4o")
 }
 
+/// Infer multimodal image support from provider and model ID when live metadata is absent.
+pub(crate) fn infer_supports_vision(provider: Provider, model_id: &str) -> bool {
+    match provider {
+        Provider::Gemini => gemini_supports_vision(model_id),
+        Provider::Groq => openai_supports_vision(model_id),
+    }
+}
+
 /// Gemini REST v1beta backend (`generativelanguage.googleapis.com/v1beta`).
 #[derive(Clone)]
 pub(crate) struct GeminiBackend {
@@ -555,12 +633,16 @@ impl ProviderBackend for GeminiBackend {
             let url = format!("{}/models/{model_id}:generateContent", self.base_url);
             let mut parts = vec![json!({ "text": req.user_text })];
             if let Some(png) = req.image_png {
-                parts.push(json!({
-                    "inlineData": {
-                        "mimeType": "image/png",
-                        "data": BASE64.encode(png)
-                    }
-                }));
+                if req.allow_vision {
+                    parts.push(json!({
+                        "inlineData": {
+                            "mimeType": "image/png",
+                            "data": BASE64.encode(png)
+                        }
+                    }));
+                } else {
+                    parts.push(json!({ "text": SCREENSHOT_OMITTED_NOTE }));
+                }
             }
             if let Some(note) = req.reminder {
                 parts.push(json!({ "text": note }));
@@ -807,14 +889,18 @@ impl ProviderBackend for OpenAiCompatBackend {
         Box::pin(async move {
             ensure_non_empty_key(api_key)?;
             let url = format!("{}/chat/completions", self.base_url);
-            let user_content = if let Some(png) = req.image_png {
-                let data_url = format!("data:image/png;base64,{}", BASE64.encode(png));
-                json!([
-                    { "type": "text", "text": req.user_text },
-                    { "type": "image_url", "image_url": { "url": data_url } }
-                ])
-            } else {
-                Value::String(req.user_text.to_string())
+            let user_content = match (req.image_png, req.allow_vision) {
+                (Some(png), true) => {
+                    let data_url = format!("data:image/png;base64,{}", BASE64.encode(png));
+                    json!([
+                        { "type": "text", "text": req.user_text },
+                        { "type": "image_url", "image_url": { "url": data_url } }
+                    ])
+                }
+                (Some(_), false) => {
+                    Value::String(format!("{}\n{SCREENSHOT_OMITTED_NOTE}", req.user_text))
+                }
+                (None, _) => Value::String(req.user_text.to_string()),
             };
             let mut messages = vec![
                 json!({ "role": "system", "content": req.system }),

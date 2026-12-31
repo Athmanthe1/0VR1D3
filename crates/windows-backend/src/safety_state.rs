@@ -16,23 +16,63 @@ pub const OVR1D3_EXTRA_INFO: usize = 0x5231_4433;
 
 /// Win32 virtual-key code for Escape.
 pub const VK_ESCAPE_CODE: u32 = 0x1B;
+/// Win32 virtual-key code used by IME / Unicode packet injection (`VK_PACKET`).
+pub const VK_PACKET_CODE: u32 = 0xE7;
 /// Maximum interval between two physical `Esc` presses to trigger the kill switch.
 pub const DOUBLE_ESC_WINDOW_MS: u64 = 500;
 /// Maximum age of a physical mouse click accepted by the approval gate.
 pub const PHYSICAL_CLICK_WINDOW_MS: u64 = 500;
 /// Auto-decline timeout for the approval card (enforced in Rust).
 pub const APPROVAL_TIMEOUT_SECS: u64 = 60;
-/// Physical mouse movement deadzone (pixels) before pausing `Drive` mode, ignoring
-/// tiny optical sensor jitter.
-pub const MOUSE_PAUSE_DEADZONE_PX: i32 = 8;
+/// Cumulative physical mouse movement threshold (pixels) required within
+/// [`MOUSE_MOVE_WINDOW_MS`] to pause `Drive` mode (filters OS/touchpad jitter).
+pub const MOUSE_MOVE_PAUSE_THRESHOLD_PX: i32 = 36;
+/// Sliding time window (ms) for accumulating physical mouse movement distance.
+pub const MOUSE_MOVE_WINDOW_MS: u64 = 300;
+/// Grace window (ms) after `open_app`, `open_url`, `focus_window`, or a `SendInput`
+/// click/move during which OS-synthesized `WM_MOUSEMOVE` events re-anchor without pausing.
+/// Physical `Esc x2`, button clicks, wheel events, and key presses stay live immediately.
+pub const MOUSE_MOVE_GRACE_MS: u64 = 350;
+/// Kept as an alias matching the updated cumulative threshold for external callers.
+pub const MOUSE_PAUSE_DEADZONE_PX: i32 = MOUSE_MOVE_PAUSE_THRESHOLD_PX;
+
+/// Win32 message IDs recorded in diagnostic pause reasons.
+pub const WM_LBUTTONDOWN_CODE: u32 = 0x0201;
+pub const WM_RBUTTONDOWN_CODE: u32 = 0x0204;
+pub const WM_MBUTTONDOWN_CODE: u32 = 0x0207;
+pub const WM_MOUSEWHEEL_CODE: u32 = 0x020A;
+pub const WM_MOUSEHWHEEL_CODE: u32 = 0x020E;
+
+const PAUSE_REASON_NONE: u32 = 0;
+const PAUSE_REASON_MOUSE_MOVE: u32 = 1;
+const PAUSE_REASON_MOUSE_BTN: u32 = 2;
+const PAUSE_REASON_KEY: u32 = 3;
 
 /// Normalized mouse event kind passed from `WH_MOUSE_LL` into `SafetyState`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MouseEventKind {
     LeftDown,
     LeftUp,
+    RightDown,
+    MiddleDown,
+    Wheel,
+    HWheel,
     Move,
     Other,
+}
+
+impl MouseEventKind {
+    #[inline]
+    fn msg_code(self) -> u32 {
+        match self {
+            MouseEventKind::LeftDown => WM_LBUTTONDOWN_CODE,
+            MouseEventKind::RightDown => WM_RBUTTONDOWN_CODE,
+            MouseEventKind::MiddleDown => WM_MBUTTONDOWN_CODE,
+            MouseEventKind::Wheel => WM_MOUSEWHEEL_CODE,
+            MouseEventKind::HWheel => WM_MOUSEHWHEEL_CODE,
+            _ => 0,
+        }
+    }
 }
 
 /// Verdict returned by [`SafetyState::verify_physical_click`].
@@ -91,6 +131,14 @@ fn unpack_point(packed: u64) -> (i32, i32) {
     let x = (packed >> 32) as u32 as i32;
     let y = (packed & 0xFFFF_FFFF) as u32 as i32;
     (x, y)
+}
+
+#[inline]
+fn step_distance_px(dx: i32, dy: i32) -> u64 {
+    let x = dx as i64;
+    let y = dy as i64;
+    let sq = x.saturating_mul(x).saturating_add(y.saturating_mul(y)) as u64;
+    sq.isqrt()
 }
 
 /// Lock-free, single-writer SeqLock slot storing `(x, y, timestamp_ms)` for a mouse event.
@@ -161,6 +209,15 @@ pub struct SafetyState {
     rejected_synthetic_clicks: AtomicU64,
     drive_anchor_set: AtomicBool,
     drive_anchor_point: AtomicU64,
+    last_mouse_set: AtomicBool,
+    last_mouse_point: AtomicU64,
+    move_window_start_plus_one: AtomicU64,
+    move_window_accum_px: AtomicU64,
+    move_grace_until_plus_one: AtomicU64,
+    pause_reason_kind: AtomicU32,
+    pause_reason_a: AtomicU64,
+    pause_reason_b: AtomicU64,
+    pause_reason_c: AtomicU64,
     phys_down: AtomicMouseSample,
     phys_up: AtomicMouseSample,
 }
@@ -187,8 +244,52 @@ impl SafetyState {
             rejected_synthetic_clicks: AtomicU64::new(0),
             drive_anchor_set: AtomicBool::new(false),
             drive_anchor_point: AtomicU64::new(0),
+            last_mouse_set: AtomicBool::new(false),
+            last_mouse_point: AtomicU64::new(0),
+            move_window_start_plus_one: AtomicU64::new(0),
+            move_window_accum_px: AtomicU64::new(0),
+            move_grace_until_plus_one: AtomicU64::new(0),
+            pause_reason_kind: AtomicU32::new(PAUSE_REASON_NONE),
+            pause_reason_a: AtomicU64::new(0),
+            pause_reason_b: AtomicU64::new(0),
+            pause_reason_c: AtomicU64::new(0),
             phys_down: AtomicMouseSample::new(),
             phys_up: AtomicMouseSample::new(),
+        }
+    }
+
+    #[inline]
+    fn reset_move_tracking(&self, cursor: Option<(i32, i32)>) {
+        self.move_window_start_plus_one.store(0, Ordering::Release);
+        self.move_window_accum_px.store(0, Ordering::Release);
+        if let Some((x, y)) = cursor {
+            let packed = pack_point(x, y);
+            self.drive_anchor_point.store(packed, Ordering::Release);
+            self.drive_anchor_set.store(true, Ordering::Release);
+            self.last_mouse_point.store(packed, Ordering::Release);
+            self.last_mouse_set.store(true, Ordering::Release);
+        } else {
+            self.drive_anchor_set.store(false, Ordering::Release);
+            self.last_mouse_set.store(false, Ordering::Release);
+        }
+    }
+
+    #[inline]
+    fn clear_pause_reason(&self) {
+        self.pause_reason_kind
+            .store(PAUSE_REASON_NONE, Ordering::Release);
+        self.pause_reason_a.store(0, Ordering::Release);
+        self.pause_reason_b.store(0, Ordering::Release);
+        self.pause_reason_c.store(0, Ordering::Release);
+    }
+
+    #[inline]
+    fn trigger_pause(&self, kind: u32, a: u64, b: u64, c: u64) {
+        if !self.paused.swap(true, Ordering::AcqRel) {
+            self.pause_reason_a.store(a, Ordering::Release);
+            self.pause_reason_b.store(b, Ordering::Release);
+            self.pause_reason_c.store(c, Ordering::Release);
+            self.pause_reason_kind.store(kind, Ordering::Release);
         }
     }
 
@@ -211,6 +312,34 @@ impl SafetyState {
 
     pub fn is_approval_active(&self) -> bool {
         self.approval_active.load(Ordering::Acquire)
+    }
+
+    /// Return the human-readable trigger for the current pause state (never called on hook thread).
+    pub fn pause_reason_string(&self) -> String {
+        let kind = self.pause_reason_kind.load(Ordering::Acquire);
+        let a = self.pause_reason_a.load(Ordering::Acquire);
+        let b = self.pause_reason_b.load(Ordering::Acquire);
+        let c = self.pause_reason_c.load(Ordering::Acquire);
+        match kind {
+            PAUSE_REASON_MOUSE_MOVE => {
+                let dx = a as u32 as i32;
+                let dy = b as u32 as i32;
+                format!("mouse_move dx={dx} dy={dy} cum={c}px")
+            }
+            PAUSE_REASON_MOUSE_BTN => format!("mouse_btn msg=0x{a:x}"),
+            PAUSE_REASON_KEY => format!("key vk=0x{a:x}"),
+            _ => "unknown".into(),
+        }
+    }
+
+    pub fn current_anchor(&self) -> Option<(i32, i32)> {
+        if self.drive_anchor_set.load(Ordering::Acquire) {
+            Some(unpack_point(
+                self.drive_anchor_point.load(Ordering::Acquire),
+            ))
+        } else {
+            None
+        }
     }
 
     pub fn take_approval_esc_declined(&self) -> bool {
@@ -247,24 +376,39 @@ impl SafetyState {
         self.phys_up.load()
     }
 
-    /// Clear `cancel` and transient state ONLY when starting a brand-new task.
-    pub fn start_new_task(&self, drive_mode: bool) {
+    /// Arm a new task using an explicit cursor anchor (testable cross-platform).
+    pub fn start_new_task_with_cursor(&self, drive_mode: bool, cursor: Option<(i32, i32)>) {
         self.paused.store(false, Ordering::Release);
+        self.clear_pause_reason();
         self.approval_active.store(false, Ordering::Release);
         self.approval_esc_declined.store(false, Ordering::Release);
         self.last_esc_plus_one.store(0, Ordering::Release);
         self.last_cancel_ms_plus_one.store(0, Ordering::Release);
-        self.drive_anchor_set.store(false, Ordering::Release);
-        self.drive_anchor_point.store(0, Ordering::Release);
+        self.move_grace_until_plus_one.store(0, Ordering::Release);
+        self.reset_move_tracking(if drive_mode { cursor } else { None });
         self.drive_active.store(drive_mode, Ordering::Release);
         self.cancel.store(false, Ordering::SeqCst);
+    }
+
+    /// Clear `cancel` and transient state ONLY when starting a brand-new task.
+    /// In `Drive` mode on Windows, initializes the mouse anchor from `GetCursorPos()`
+    /// (never `(0, 0)`).
+    pub fn start_new_task(&self, drive_mode: bool) {
+        let cursor = if drive_mode {
+            platform_cursor_pos()
+        } else {
+            None
+        };
+        self.start_new_task_with_cursor(drive_mode, cursor);
     }
 
     /// Mark the active task as finished without clearing `cancel` (cleared only on next start).
     pub fn finish_task(&self) {
         self.drive_active.store(false, Ordering::Release);
-        self.drive_anchor_set.store(false, Ordering::Release);
+        self.move_grace_until_plus_one.store(0, Ordering::Release);
+        self.reset_move_tracking(None);
         self.paused.store(false, Ordering::Release);
+        self.clear_pause_reason();
         self.approval_active.store(false, Ordering::Release);
         self.approval_esc_declined.store(false, Ordering::Release);
     }
@@ -285,10 +429,36 @@ impl SafetyState {
         self.paused.store(false, Ordering::Release);
     }
 
-    /// Resume a paused `Drive` task after user takeover.
-    pub fn resume(&self) {
-        self.drive_anchor_set.store(false, Ordering::Release);
+    /// Resume a paused `Drive` task with an explicit cursor anchor (testable cross-platform).
+    pub fn resume_with_cursor(&self, cursor: Option<(i32, i32)>, now_ms: u64) {
+        self.clear_pause_reason();
+        self.reset_move_tracking(cursor);
+        self.move_grace_until_plus_one.store(
+            now_ms.saturating_add(MOUSE_MOVE_GRACE_MS).saturating_add(1),
+            Ordering::Release,
+        );
         self.paused.store(false, Ordering::Release);
+    }
+
+    /// Resume a paused `Drive` task after user takeover, syncing anchor from `GetCursorPos()`.
+    pub fn resume(&self) {
+        self.resume_with_cursor(platform_cursor_pos(), monotonic_ms());
+    }
+
+    /// Sync the mouse anchor and apply a 350 ms `WM_MOUSEMOVE` grace window after
+    /// `open_app`, `open_url`, `focus_window`, or a `SendInput` click/move completes.
+    /// Physical `Esc x2`, mouse clicks, wheel events, and key presses stay active immediately.
+    pub fn mark_mouse_grace_at(&self, now_ms: u64, cursor: Option<(i32, i32)>) {
+        self.reset_move_tracking(cursor);
+        self.move_grace_until_plus_one.store(
+            now_ms.saturating_add(MOUSE_MOVE_GRACE_MS).saturating_add(1),
+            Ordering::Release,
+        );
+    }
+
+    /// Platform convenience wrapper reading `GetCursorPos()` and `monotonic_ms()`.
+    pub fn mark_mouse_grace(&self) {
+        self.mark_mouse_grace_at(monotonic_ms(), platform_cursor_pos());
     }
 
     /// Configure an optional rebindable stop hotkey virtual-key code (`0` disables).
@@ -299,7 +469,7 @@ impl SafetyState {
     /// Handle a keyboard event from `WH_KEYBOARD_LL`. Lock-free and non-blocking.
     #[inline]
     pub fn on_key_event(&self, vk_code: u32, is_down: bool, is_physical: bool, now_ms: u64) {
-        if !is_physical || !is_down {
+        if !is_physical || !is_down || vk_code == VK_PACKET_CODE {
             return;
         }
 
@@ -329,7 +499,7 @@ impl SafetyState {
         if self.drive_active.load(Ordering::Acquire)
             && !self.approval_active.load(Ordering::Acquire)
         {
-            self.paused.store(true, Ordering::Release);
+            self.trigger_pause(PAUSE_REASON_KEY, vk_code as u64, 0, 0);
         }
     }
 
@@ -348,39 +518,100 @@ impl SafetyState {
                 self.last_synth_mouse_plus_one
                     .store(now_ms.saturating_add(1), Ordering::Release);
             }
+            // Keep anchor and last cursor synced to injected positions so the next
+            // non-injected OS WM_MOUSEMOVE never sees a fake jump back to the old anchor.
+            if matches!(
+                kind,
+                MouseEventKind::Move | MouseEventKind::LeftDown | MouseEventKind::LeftUp
+            ) {
+                self.reset_move_tracking(Some((x, y)));
+            }
             return;
         }
 
         match kind {
             MouseEventKind::LeftDown => self.phys_down.store(x, y, now_ms),
             MouseEventKind::LeftUp => self.phys_up.store(x, y, now_ms),
-            MouseEventKind::Move | MouseEventKind::Other => {}
+            MouseEventKind::RightDown
+            | MouseEventKind::MiddleDown
+            | MouseEventKind::Wheel
+            | MouseEventKind::HWheel
+            | MouseEventKind::Move
+            | MouseEventKind::Other => {}
         }
 
         if self.drive_active.load(Ordering::Acquire)
             && !self.approval_active.load(Ordering::Acquire)
         {
             match kind {
-                // Physical button-down or wheel immediately pauses Drive.
-                MouseEventKind::LeftDown | MouseEventKind::Other => {
-                    self.paused.store(true, Ordering::Release);
+                // Physical button-down or wheel immediately pauses Drive (even during grace window).
+                MouseEventKind::LeftDown
+                | MouseEventKind::RightDown
+                | MouseEventKind::MiddleDown
+                | MouseEventKind::Wheel
+                | MouseEventKind::HWheel
+                | MouseEventKind::Other => {
+                    self.trigger_pause(PAUSE_REASON_MOUSE_BTN, kind.msg_code() as u64, 0, 0);
                 }
                 // Ignore trailing button-up so releasing a click used to start Drive doesn't pause.
                 MouseEventKind::LeftUp => {}
-                // Ignore tiny optical jitter under `MOUSE_PAUSE_DEADZONE_PX` from start/resume anchor.
                 MouseEventKind::Move => {
-                    if !self.drive_anchor_set.load(Ordering::Acquire) {
+                    // First move without a pre-seeded anchor simply initializes the anchor.
+                    if !self.last_mouse_set.load(Ordering::Acquire)
+                        || !self.drive_anchor_set.load(Ordering::Acquire)
+                    {
+                        self.reset_move_tracking(Some((x, y)));
+                        return;
+                    }
+
+                    let (lx, ly) = unpack_point(self.last_mouse_point.load(Ordering::Acquire));
+                    // Ignore zero-delta WM_MOUSEMOVE events emitted by Windows on window
+                    // activation / cursor shape changes without LLMHF_INJECTED.
+                    if x == lx && y == ly {
+                        return;
+                    }
+
+                    let grace_until = self.move_grace_until_plus_one.load(Ordering::Acquire);
+                    if grace_until != 0 && now_ms < grace_until - 1 {
+                        // During post-action grace window, re-anchor without pausing.
+                        self.reset_move_tracking(Some((x, y)));
+                        return;
+                    }
+
+                    self.last_mouse_point
+                        .store(pack_point(x, y), Ordering::Release);
+
+                    let dx = x.saturating_sub(lx);
+                    let dy = y.saturating_sub(ly);
+                    let step = step_distance_px(dx, dy);
+
+                    let win_start_p1 = self.move_window_start_plus_one.load(Ordering::Acquire);
+                    let accum = if win_start_p1 == 0
+                        || now_ms.saturating_sub(win_start_p1 - 1) > MOUSE_MOVE_WINDOW_MS
+                    {
+                        self.move_window_start_plus_one
+                            .store(now_ms.saturating_add(1), Ordering::Release);
                         self.drive_anchor_point
-                            .store(pack_point(x, y), Ordering::Release);
-                        self.drive_anchor_set.store(true, Ordering::Release);
+                            .store(pack_point(lx, ly), Ordering::Release);
+                        step
                     } else {
+                        self.move_window_accum_px
+                            .load(Ordering::Acquire)
+                            .saturating_add(step)
+                    };
+                    self.move_window_accum_px.store(accum, Ordering::Release);
+
+                    if accum > MOUSE_MOVE_PAUSE_THRESHOLD_PX as u64 {
                         let (ax, ay) =
                             unpack_point(self.drive_anchor_point.load(Ordering::Acquire));
-                        let dx = x.saturating_sub(ax).saturating_abs();
-                        let dy = y.saturating_sub(ay).saturating_abs();
-                        if dx >= MOUSE_PAUSE_DEADZONE_PX || dy >= MOUSE_PAUSE_DEADZONE_PX {
-                            self.paused.store(true, Ordering::Release);
-                        }
+                        let total_dx = x.saturating_sub(ax);
+                        let total_dy = y.saturating_sub(ay);
+                        self.trigger_pause(
+                            PAUSE_REASON_MOUSE_MOVE,
+                            total_dx as u32 as u64,
+                            total_dy as u32 as u64,
+                            accum,
+                        );
                     }
                 }
             }
@@ -466,6 +697,18 @@ impl SafetyState {
     }
 }
 
+#[inline]
+fn platform_cursor_pos() -> Option<(i32, i32)> {
+    #[cfg(windows)]
+    {
+        crate::hooks::cursor_pos()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
 /// Process-wide singleton `SafetyState` accessible from Win32 hook callbacks without locks.
 pub fn global_safety() -> &'static SafetyState {
     static STATE: OnceLock<SafetyState> = OnceLock::new();
@@ -537,35 +780,102 @@ mod tests {
     }
 
     #[test]
-    fn drive_mode_pauses_on_physical_input_only() {
+    fn drive_mode_pauses_on_physical_input_only_and_logs_reason() {
         let s = SafetyState::new();
-        s.start_new_task(true);
+        s.start_new_task_with_cursor(true, Some((120, 140)));
+        assert_eq!(s.current_anchor(), Some((120, 140)));
 
-        // Injected input does not pause Drive.
+        // Injected input and VK_PACKET never pause Drive.
         s.on_key_event(0x41, true, false, 100);
+        s.on_key_event(VK_PACKET_CODE, true, true, 105);
         s.on_mouse_event(MouseEventKind::LeftDown, 50, 50, false, 110);
         assert!(!s.is_paused());
 
-        // Physical key pauses Drive; resume clears it.
+        // Physical key pauses Drive with diagnostic reason; resume clears it.
         s.on_key_event(0x41, true, true, 200);
         assert!(s.is_paused());
-        s.resume();
+        assert_eq!(s.pause_reason_string(), "key vk=0x41");
+        s.resume_with_cursor(Some((120, 140)), 250);
         assert!(!s.is_paused());
 
-        // Physical mouse move below 8 px deadzone does NOT pause Drive; >= 8 px pauses.
-        s.on_mouse_event(MouseEventKind::Move, 120, 140, true, 300); // sets anchor
-        assert!(!s.is_paused());
-        s.on_mouse_event(MouseEventKind::Move, 125, 144, true, 310); // 5px/4px jitter
-        assert!(!s.is_paused());
-        s.on_mouse_event(MouseEventKind::Move, 128, 140, true, 320); // 8px move
+        // After grace window expires, physical right-click immediately pauses.
+        s.on_mouse_event(MouseEventKind::RightDown, 200, 200, true, 300);
         assert!(s.is_paused());
-        s.resume();
-        assert!(!s.is_paused());
+        assert_eq!(s.pause_reason_string(), "mouse_btn msg=0x204");
+        s.resume_with_cursor(Some((120, 140)), 350);
 
         // During an approval card prompt, physical mouse interaction does not spuriously pause.
         s.set_approval_active(true);
         s.on_mouse_event(MouseEventKind::LeftDown, 200, 200, true, 400);
         assert!(!s.is_paused());
+    }
+
+    #[test]
+    fn injected_move_updates_anchor_and_zero_delta_moves_are_ignored() {
+        let s = SafetyState::new();
+        s.start_new_task_with_cursor(true, Some((100, 100)));
+
+        // Injected SendInput moves cursor across the screen to (900, 500).
+        s.on_mouse_event(MouseEventKind::Move, 900, 500, false, 100);
+        assert_eq!(s.current_anchor(), Some((900, 500)));
+        assert!(!s.is_paused());
+
+        // Next OS/window-activation WM_MOUSEMOVE at (900, 500) without LLMHF_INJECTED
+        // must be ignored (zero delta) and must NOT measure 800px back to (100, 100).
+        s.on_mouse_event(MouseEventKind::Move, 900, 500, true, 120);
+        assert!(!s.is_paused());
+
+        // Small jitter (< 36 px) stays unpaused.
+        s.on_mouse_event(MouseEventKind::Move, 912, 500, true, 140);
+        assert!(!s.is_paused());
+    }
+
+    #[test]
+    fn sliding_window_36px_300ms_threshold_for_mouse_move() {
+        let s = SafetyState::new();
+        s.start_new_task_with_cursor(true, Some((500, 500)));
+
+        // Exact 36 px within 300 ms does NOT pause (must exceed 36 px).
+        s.on_mouse_event(MouseEventKind::Move, 518, 500, true, 100); // 18 px
+        s.on_mouse_event(MouseEventKind::Move, 536, 500, true, 200); // +18 = 36 px
+        assert!(!s.is_paused());
+
+        // Idle > 300 ms resets the sliding window.
+        s.on_mouse_event(MouseEventKind::Move, 556, 500, true, 501); // 20 px new window
+        assert!(!s.is_paused());
+
+        // Another 20 px within 300 ms -> cumulative 40 px > 36 px => PAUSED with reason!
+        s.on_mouse_event(MouseEventKind::Move, 576, 500, true, 650);
+        assert!(s.is_paused());
+        assert_eq!(s.pause_reason_string(), "mouse_move dx=40 dy=0 cum=40px");
+    }
+
+    #[test]
+    fn grace_window_ignores_os_moves_but_honors_clicks_keys_and_double_esc() {
+        let s = SafetyState::new();
+        s.start_new_task_with_cursor(true, Some((100, 100)));
+        s.mark_mouse_grace_at(1_000, Some((100, 100)));
+
+        // Big OS cursor jump inside 350 ms grace window only re-anchors.
+        s.on_mouse_event(MouseEventKind::Move, 400, 400, true, 1_200);
+        assert!(!s.is_paused());
+        assert_eq!(s.current_anchor(), Some((400, 400)));
+
+        // Physical mouse button click STILL pauses immediately during grace window!
+        s.on_mouse_event(MouseEventKind::LeftDown, 400, 400, true, 1_250);
+        assert!(s.is_paused());
+        assert_eq!(s.pause_reason_string(), "mouse_btn msg=0x201");
+
+        // Double Esc STILL cancels immediately during grace window!
+        s.on_key_event(VK_ESCAPE_CODE, true, true, 1_260);
+        s.on_key_event(VK_ESCAPE_CODE, true, true, 1_300);
+        assert!(s.is_cancelled());
+
+        // After 350 ms grace expires, > 36 px physical movement pauses again.
+        s.start_new_task_with_cursor(true, Some((100, 100)));
+        s.mark_mouse_grace_at(2_000, Some((100, 100)));
+        s.on_mouse_event(MouseEventKind::Move, 160, 100, true, 2_350);
+        assert!(s.is_paused());
     }
 
     #[test]

@@ -36,8 +36,8 @@ use windows::Win32::System::StationsAndDesktops::{
     DESKTOP_READOBJECTS, HDESK, UOI_NAME,
 };
 use windows::Win32::System::Threading::{
-    GetCurrentProcessId, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW,
-    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId, OpenProcess, OpenProcessToken,
+    QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::System::Variant::{VT_ARRAY, VT_I4};
 use windows::Win32::UI::Accessibility::{
@@ -56,13 +56,15 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, EnumWindows, GetAncestor, GetClassNameW, GetForegroundWindow,
-    GetLastActivePopup, GetSystemMetrics, GetWindow, GetWindowLongPtrW, GetWindowRect,
-    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
-    IsWindowVisible, SendMessageTimeoutW, SetForegroundWindow, SetWindowDisplayAffinity,
-    ShowWindow, WindowFromPoint, GA_ROOT, GWL_EXSTYLE, GW_ENABLEDPOPUP, GW_OWNER, SMTO_ABORTIFHUNG,
-    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_RESTORE,
-    WDA_EXCLUDEFROMCAPTURE, WM_SETTEXT, WS_EX_TOOLWINDOW,
+    AllowSetForegroundWindow, BringWindowToTop, EnumChildWindows, EnumWindows, GetAncestor,
+    GetClassNameW, GetForegroundWindow, GetLastActivePopup, GetSystemMetrics, GetWindow,
+    GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, SendMessageTimeoutW,
+    SetForegroundWindow, SetWindowDisplayAffinity, SetWindowPos, ShowWindow, WindowFromPoint,
+    GA_ROOT, GWL_EXSTYLE, GW_ENABLEDPOPUP, GW_OWNER, HWND_NOTOPMOST, HWND_TOPMOST,
+    SMTO_ABORTIFHUNG, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_RESTORE, SW_SHOW, WDA_EXCLUDEFROMCAPTURE,
+    WM_SETTEXT, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
 
 use crate::model::VirtualDesktop;
@@ -604,20 +606,135 @@ pub fn pick_target_hwnd(current_target: Option<isize>) -> Result<isize, String> 
         .ok_or_else(|| "no eligible target window found".into())
 }
 
-/// Bring `hwnd_raw` to the foreground (restoring if minimized).
+struct AttachThreadGuard {
+    from_tid: u32,
+    to_tid: u32,
+    attached: bool,
+}
+
+impl AttachThreadGuard {
+    fn attach(from_tid: u32, to_tid: u32) -> Self {
+        let attached = if from_tid != 0 && to_tid != 0 && from_tid != to_tid {
+            unsafe { AttachThreadInput(from_tid, to_tid, true) }.as_bool()
+        } else {
+            false
+        };
+        Self {
+            from_tid,
+            to_tid,
+            attached,
+        }
+    }
+}
+
+impl Drop for AttachThreadGuard {
+    fn drop(&mut self) {
+        if self.attached {
+            unsafe {
+                let _ = AttachThreadInput(self.from_tid, self.to_tid, false);
+            }
+        }
+    }
+}
+
+fn is_foreground_matching(target: HWND) -> bool {
+    let fg = unsafe { GetForegroundWindow() };
+    if fg.is_invalid() {
+        return false;
+    }
+    let root = unsafe { GetAncestor(fg, GA_ROOT) };
+    let actual = if !root.is_invalid() { root } else { fg };
+    if actual == target {
+        return true;
+    }
+    let target_pid = window_pid(target);
+    target_pid != 0 && window_pid(actual) == target_pid
+}
+
+/// Bring `hwnd_raw` to the foreground (restoring if minimized) using safe Win32
+/// foreground activation (zero untagged `SendInput` / `keybd_event`) and verify the
+/// active window actually switched.
 pub fn focus_hwnd(hwnd_raw: isize) -> Result<(), String> {
     ensure_desktop_accessible()?;
     if !is_valid_window(hwnd_raw) {
         return Err("target window is no longer open".into());
     }
     let hwnd = HWND(hwnd_raw as *mut c_void);
+    let target_pid = window_pid(hwnd);
     unsafe {
         if IsIconic(hwnd).as_bool() {
             let _ = ShowWindow(hwnd, SW_RESTORE);
         }
-        let _ = SetForegroundWindow(hwnd);
+        if is_foreground_matching(hwnd) {
+            return Ok(());
+        }
+
+        let _ = AllowSetForegroundWindow(target_pid);
+        let cur_tid = GetCurrentThreadId();
+        let fg = GetForegroundWindow();
+        let fg_tid = if !fg.is_invalid() {
+            GetWindowThreadProcessId(fg, None)
+        } else {
+            0
+        };
+        let target_tid = GetWindowThreadProcessId(hwnd, None);
+
+        {
+            let _g1 = AttachThreadGuard::attach(cur_tid, fg_tid);
+            let _g2 = if target_tid != fg_tid {
+                Some(AttachThreadGuard::attach(cur_tid, target_tid))
+            } else {
+                None
+            };
+            let _ = BringWindowToTop(hwnd);
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = SetForegroundWindow(hwnd);
+        }
+
+        if !is_foreground_matching(hwnd) {
+            // Last-resort Z-order nudge only for non-topmost windows so we never strip WS_EX_TOPMOST.
+            let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+            if (ex_style & WS_EX_TOPMOST.0) == 0 {
+                let _ = SetWindowPos(
+                    hwnd,
+                    Some(HWND_TOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+                );
+                let _ = SetWindowPos(
+                    hwnd,
+                    Some(HWND_NOTOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+                );
+                let _ = SetForegroundWindow(hwnd);
+            }
+        }
     }
-    Ok(())
+
+    let deadline = std::time::Instant::now() + Duration::from_millis(500);
+    while std::time::Instant::now() < deadline {
+        if is_foreground_matching(hwnd) {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(40));
+    }
+
+    if is_foreground_matching(hwnd) {
+        Ok(())
+    } else {
+        let info = window_info_for_hwnd(hwnd_raw, 0);
+        Err(format!(
+            "failed to bring window to foreground: {} ({})",
+            info.title, info.app
+        ))
+    }
 }
 
 /// Extract a dotted runtime ID key string from a `SAFEARRAY` of `i32` without taking ownership.
