@@ -29,10 +29,13 @@ pub const APPROVAL_TIMEOUT_SECS: u64 = 60;
 pub const MOUSE_MOVE_PAUSE_THRESHOLD_PX: i32 = 36;
 /// Sliding time window (ms) for accumulating physical mouse movement distance.
 pub const MOUSE_MOVE_WINDOW_MS: u64 = 300;
-/// Grace window (ms) after `open_app`, `open_url`, `focus_window`, or a `SendInput`
-/// click/move during which OS-synthesized `WM_MOUSEMOVE` events re-anchor without pausing.
-/// Physical `Esc x2`, button clicks, wheel events, and key presses stay live immediately.
+/// Grace window (ms) after normal `SendInput` click/move completes during which OS-synthesized
+/// `WM_MOUSEMOVE` events re-anchor without pausing.
 pub const MOUSE_MOVE_GRACE_MS: u64 = 350;
+/// Extended grace window (ms) after `open_app`, `open_url`, or `focus_window` so browser/app
+/// activation cursor warps (e.g., `dx=-41`) never falsely pause `Drive`.
+/// Physical `Esc x2`, button clicks, wheel events, and key presses stay live immediately.
+pub const POST_LAUNCH_MOUSE_GRACE_MS: u64 = 1_000;
 /// Kept as an alias matching the updated cumulative threshold for external callers.
 pub const MOUSE_PAUSE_DEADZONE_PX: i32 = MOUSE_MOVE_PAUSE_THRESHOLD_PX;
 
@@ -214,6 +217,7 @@ pub struct SafetyState {
     move_window_start_plus_one: AtomicU64,
     move_window_accum_px: AtomicU64,
     move_grace_until_plus_one: AtomicU64,
+    reanchor_on_grace_exit: AtomicBool,
     pause_reason_kind: AtomicU32,
     pause_reason_a: AtomicU64,
     pause_reason_b: AtomicU64,
@@ -249,6 +253,7 @@ impl SafetyState {
             move_window_start_plus_one: AtomicU64::new(0),
             move_window_accum_px: AtomicU64::new(0),
             move_grace_until_plus_one: AtomicU64::new(0),
+            reanchor_on_grace_exit: AtomicBool::new(false),
             pause_reason_kind: AtomicU32::new(PAUSE_REASON_NONE),
             pause_reason_a: AtomicU64::new(0),
             pause_reason_b: AtomicU64::new(0),
@@ -385,6 +390,7 @@ impl SafetyState {
         self.last_esc_plus_one.store(0, Ordering::Release);
         self.last_cancel_ms_plus_one.store(0, Ordering::Release);
         self.move_grace_until_plus_one.store(0, Ordering::Release);
+        self.reanchor_on_grace_exit.store(false, Ordering::Release);
         self.reset_move_tracking(if drive_mode { cursor } else { None });
         self.drive_active.store(drive_mode, Ordering::Release);
         self.cancel.store(false, Ordering::SeqCst);
@@ -406,6 +412,7 @@ impl SafetyState {
     pub fn finish_task(&self) {
         self.drive_active.store(false, Ordering::Release);
         self.move_grace_until_plus_one.store(0, Ordering::Release);
+        self.reanchor_on_grace_exit.store(false, Ordering::Release);
         self.reset_move_tracking(None);
         self.paused.store(false, Ordering::Release);
         self.clear_pause_reason();
@@ -446,10 +453,11 @@ impl SafetyState {
     }
 
     /// Sync the mouse anchor and apply a 350 ms `WM_MOUSEMOVE` grace window after
-    /// `open_app`, `open_url`, `focus_window`, or a `SendInput` click/move completes.
+    /// a `SendInput` click/move completes.
     /// Physical `Esc x2`, mouse clicks, wheel events, and key presses stay active immediately.
     pub fn mark_mouse_grace_at(&self, now_ms: u64, cursor: Option<(i32, i32)>) {
         self.reset_move_tracking(cursor);
+        self.reanchor_on_grace_exit.store(false, Ordering::Release);
         self.move_grace_until_plus_one.store(
             now_ms.saturating_add(MOUSE_MOVE_GRACE_MS).saturating_add(1),
             Ordering::Release,
@@ -459,6 +467,33 @@ impl SafetyState {
     /// Platform convenience wrapper reading `GetCursorPos()` and `monotonic_ms()`.
     pub fn mark_mouse_grace(&self) {
         self.mark_mouse_grace_at(monotonic_ms(), platform_cursor_pos());
+    }
+
+    /// Extended 1,000 ms `WM_MOUSEMOVE` grace window after `open_app`, `open_url`, or
+    /// `focus_window`, re-anchoring `(anchor_x, anchor_y)` when the grace window exits.
+    /// Physical `Esc x2`, mouse clicks, wheel events, and key presses stay active immediately.
+    pub fn mark_launch_mouse_grace_at(&self, now_ms: u64, cursor: Option<(i32, i32)>) {
+        self.reset_move_tracking(cursor);
+        self.reanchor_on_grace_exit.store(true, Ordering::Release);
+        self.move_grace_until_plus_one.store(
+            now_ms
+                .saturating_add(POST_LAUNCH_MOUSE_GRACE_MS)
+                .saturating_add(1),
+            Ordering::Release,
+        );
+    }
+
+    /// Platform convenience wrapper reading `GetCursorPos()` and `monotonic_ms()`.
+    pub fn mark_launch_mouse_grace(&self) {
+        self.mark_launch_mouse_grace_at(monotonic_ms(), platform_cursor_pos());
+    }
+
+    /// Re-anchor the mouse tracking origin from `GetCursorPos()` (e.g. after grace exit).
+    pub fn reanchor_cursor(&self) {
+        if let Some(pos) = platform_cursor_pos() {
+            self.reset_move_tracking(Some(pos));
+            self.reanchor_on_grace_exit.store(false, Ordering::Release);
+        }
     }
 
     /// Configure an optional rebindable stop hotkey virtual-key code (`0` disables).
@@ -574,6 +609,12 @@ impl SafetyState {
                     let grace_until = self.move_grace_until_plus_one.load(Ordering::Acquire);
                     if grace_until != 0 && now_ms < grace_until - 1 {
                         // During post-action grace window, re-anchor without pausing.
+                        self.reset_move_tracking(Some((x, y)));
+                        return;
+                    }
+                    // After a post-launch/focus grace window ends, re-anchor once on the first
+                    // cursor sample so pre-grace cursor warps never compute a fake jump delta.
+                    if self.reanchor_on_grace_exit.swap(false, Ordering::AcqRel) {
                         self.reset_move_tracking(Some((x, y)));
                         return;
                     }
@@ -1043,5 +1084,40 @@ mod tests {
         assert!(s.take_approval_esc_declined());
         assert!(!s.take_approval_esc_declined());
         assert!(!s.is_cancelled());
+    }
+
+    #[test]
+    fn post_launch_grace_window_is_1000ms_and_reanchors_while_clicks_and_esc_stay_instant() {
+        let s = SafetyState::new();
+        s.start_new_task_with_cursor(true, Some((500, 500)));
+
+        // Simulate open_url activating browser -> 1,000 ms grace window.
+        s.mark_launch_mouse_grace_at(1_000, Some((500, 500)));
+
+        // OS cursor warp dx=-41 during grace window MUST NOT pause Drive.
+        s.on_mouse_event(MouseEventKind::Move, 459, 500, true, 1_400);
+        assert!(!s.is_paused());
+        s.on_mouse_event(MouseEventKind::Move, 400, 500, true, 1_999);
+        assert!(!s.is_paused());
+
+        // First move after grace window exits re-anchors cleanly without pausing (even if far away).
+        s.on_mouse_event(MouseEventKind::Move, 200, 200, true, 2_050);
+        assert!(!s.is_paused());
+
+        // Subsequent real physical move > 36 px within 300 ms pauses immediately.
+        s.on_mouse_event(MouseEventKind::Move, 260, 200, true, 2_100);
+        assert!(s.is_paused());
+
+        // Resume and verify physical click & Esc x2 ignore the 1,000 ms grace window completely.
+        s.resume_with_cursor(Some((260, 200)), 2_200);
+        s.mark_launch_mouse_grace_at(2_200, Some((260, 200)));
+        s.on_mouse_event(MouseEventKind::LeftDown, 260, 200, true, 2_250);
+        assert!(s.is_paused());
+
+        s.resume_with_cursor(Some((260, 200)), 2_300);
+        s.mark_launch_mouse_grace_at(2_300, Some((260, 200)));
+        s.on_key_event(VK_ESCAPE_CODE, true, true, 2_320);
+        s.on_key_event(VK_ESCAPE_CODE, true, true, 2_420);
+        assert!(s.is_cancelled());
     }
 }

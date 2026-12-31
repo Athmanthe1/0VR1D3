@@ -5,7 +5,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 export type Mode = "DryRun" | "Guide" | "Background" | "Drive";
 
 /** Exact mirror of `planner::Provider`. */
-export type Provider = "gemini" | "groq";
+export type Provider = "gemini" | "groq" | "nvidia_nim";
 
 /** Exact mirror of `planner::ModelInfo`. */
 export interface ModelInfo {
@@ -110,6 +110,7 @@ export const PROVIDER_OPTIONS: ReadonlyArray<{
 }> = [
   { value: "gemini", label: "Gemini" },
   { value: "groq", label: "Groq" },
+  { value: "nvidia_nim", label: "NVIDIA NIM" },
 ];
 
 export function formatError(err: unknown): string {

@@ -360,6 +360,7 @@ pub fn move_mouse_smooth(
 }
 
 /// Perform a real virtual mouse click (single, right, or double) at physical virtual-desktop `(x, y)`.
+/// Strictly verifies `(x, y)` lies inside the target window's visible rect before moving/clicking.
 pub fn click_at(
     target_hwnd: isize,
     x: i32,
@@ -368,6 +369,13 @@ pub fn click_at(
     double: bool,
     cancel: &AtomicBool,
 ) -> Result<(), String> {
+    if let Some(vis) = crate::uia_worker::visible_window_rect(target_hwnd) {
+        if !crate::safety_state::rect_contains(&vis, x, y) {
+            return Err(format!(
+                "click point ({x}, {y}) is outside target window visible bounds"
+            ));
+        }
+    }
     move_mouse_smooth(target_hwnd, x, y, cancel)?;
     check_stop_or_pause(cancel)?;
     ensure_foreground_target(target_hwnd)?;

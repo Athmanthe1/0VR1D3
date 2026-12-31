@@ -166,24 +166,54 @@ fn map_http_error(
     retry_after: Option<&str>,
     body: &str,
     api_key: &ApiKey,
+    is_model_call: bool,
 ) -> ConnectorError {
     let raw_msg = extract_error_message(body);
     let message = scrub_secret(&raw_msg, api_key);
     let lower = message.to_lowercase();
+    let lower_body = body.to_lowercase();
 
+    if status == StatusCode::FORBIDDEN && provider == Provider::NvidiaNim && is_model_call {
+        return ConnectorError::ModelUnavailable {
+            provider,
+            message: format!("model access denied on NVIDIA NIM (HTTP 403): {message}"),
+        };
+    }
     if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
         return ConnectorError::InvalidKey(format!(
             "{provider} rejected the API key (HTTP {}): {message}",
             status.as_u16()
         ));
     }
-    if status == StatusCode::BAD_REQUEST
-        && provider == Provider::Gemini
-        && (lower.contains("api key")
-            || lower.contains("api_key_invalid")
-            || body.contains("API_KEY_INVALID"))
-    {
-        return ConnectorError::InvalidKey(format!("{provider} rejected the API key: {message}"));
+    if status == StatusCode::BAD_REQUEST {
+        if provider == Provider::Gemini
+            && (lower.contains("api key")
+                || lower.contains("api_key_invalid")
+                || body.contains("API_KEY_INVALID"))
+        {
+            return ConnectorError::InvalidKey(format!(
+                "{provider} rejected the API key: {message}"
+            ));
+        }
+        if lower.contains("\"tool calling\" is not supported")
+            || lower.contains("tool calling is not supported")
+            || lower.contains("does not support tools")
+            || lower.contains("tools are not supported")
+            || lower_body.contains("\"tool calling\" is not supported")
+            || lower_body.contains("does not support tools")
+        {
+            return ConnectorError::ModelUnavailable {
+                provider,
+                message: format!("model does not support tool calling: {message}"),
+            };
+        }
+        if lower.contains("tool call validation failed")
+            || lower.contains("not in request.tools")
+            || lower_body.contains("tool call validation failed")
+            || lower_body.contains("not in request.tools")
+        {
+            return ConnectorError::MalformedToolCall { provider, message };
+        }
     }
     if status == StatusCode::TOO_MANY_REQUESTS {
         if provider == Provider::Gemini && is_zero_quota_error(&message, body) {
@@ -455,6 +485,9 @@ fn is_usable_groq_model(id: &str, active: Option<bool>) -> bool {
         return false;
     }
     let lower = id.to_lowercase();
+    if lower.starts_with("allam-") {
+        return false;
+    }
     const EXCLUDE: &[&str] = &[
         "whisper",
         "speech",
@@ -465,6 +498,40 @@ fn is_usable_groq_model(id: &str, active: Option<bool>) -> bool {
         "moderation",
         "playai",
         "compound",
+    ];
+    !EXCLUDE.iter().any(|pat| lower.contains(pat))
+}
+
+fn is_usable_nvidia_model(id: &str, active: Option<bool>) -> bool {
+    if active == Some(false) {
+        return false;
+    }
+    let lower = id.to_lowercase();
+    const EXCLUDE: &[&str] = &[
+        "embed",
+        "rerank",
+        "retriever",
+        "bge-",
+        "e5-",
+        "guard",
+        "shield",
+        "safety",
+        "moderation",
+        "reward",
+        "whisper",
+        "speech",
+        "asr",
+        "tts",
+        "audio",
+        "parakeet",
+        "canary",
+        "diffusion",
+        "flux",
+        "sdxl",
+        "stable-diffusion",
+        "cosmos",
+        "ocr",
+        "deplot",
     ];
     !EXCLUDE.iter().any(|pat| lower.contains(pat))
 }
@@ -481,29 +548,58 @@ fn groq_model_rank(id: &str) -> (u8, String) {
         || lower.starts_with("gemma")
     {
         0
-    } else if lower.starts_with("allam-") {
-        2
     } else {
         1
     };
     (tier, lower)
 }
 
+fn nvidia_model_rank(id: &str) -> (u8, String) {
+    let lower = id.to_lowercase();
+    let tier = if lower.starts_with("meta/llama-3.3")
+        || lower.starts_with("meta/llama-3.1")
+        || lower.starts_with("nvidia/llama-3")
+        || lower.starts_with("nvidia/nemotron")
+    {
+        0
+    } else if lower.starts_with("qwen/")
+        || lower.starts_with("deepseek-ai/")
+        || lower.starts_with("mistralai/")
+        || lower.starts_with("google/gemma")
+        || lower.starts_with("meta/")
+        || lower.starts_with("nvidia/")
+    {
+        1
+    } else {
+        2
+    };
+    (tier, lower)
+}
+
+fn has_token(lower: &str, token: &str) -> bool {
+    lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|t| t == token)
+}
+
 fn openai_supports_vision(id: &str) -> bool {
     let lower = id.to_lowercase();
     lower.contains("vision")
+        || lower.contains("multimodal")
         || lower.contains("llama-4")
         || lower.contains("scout")
         || lower.contains("maverick")
         || lower.contains("pixtral")
         || lower.contains("gpt-4o")
+        || has_token(&lower, "vl")
+        || has_token(&lower, "vlm")
 }
 
 /// Infer multimodal image support from provider and model ID when live metadata is absent.
 pub(crate) fn infer_supports_vision(provider: Provider, model_id: &str) -> bool {
     match provider {
         Provider::Gemini => gemini_supports_vision(model_id),
-        Provider::Groq => openai_supports_vision(model_id),
+        Provider::Groq | Provider::NvidiaNim => openai_supports_vision(model_id),
     }
 }
 
@@ -542,6 +638,7 @@ impl ProviderBackend for GeminiBackend {
                     retry_after.as_deref(),
                     &body,
                     api_key,
+                    false,
                 ));
             }
             let val: Value = serde_json::from_str(&body)
@@ -724,6 +821,7 @@ async fn post_gemini_once(
             retry_after.as_deref(),
             &body,
             api_key,
+            true,
         ));
     }
     serde_json::from_str(&body)
@@ -808,6 +906,7 @@ impl ProviderBackend for OpenAiCompatBackend {
                     retry_after.as_deref(),
                     &body,
                     api_key,
+                    false,
                 ));
             }
             let val: Value = serde_json::from_str(&body).map_err(|e| {
@@ -825,7 +924,11 @@ impl ProviderBackend for OpenAiCompatBackend {
                     continue;
                 };
                 let active = entry.get("active").and_then(Value::as_bool);
-                if !is_usable_groq_model(id, active) {
+                let usable = match self.provider {
+                    Provider::NvidiaNim => is_usable_nvidia_model(id, active),
+                    _ => is_usable_groq_model(id, active),
+                };
+                if !usable {
                     continue;
                 }
                 let context_window = entry.get("context_window").and_then(Value::as_u64);
@@ -836,7 +939,10 @@ impl ProviderBackend for OpenAiCompatBackend {
                     context_window,
                 });
             }
-            models.sort_by_key(|m| groq_model_rank(&m.id));
+            match self.provider {
+                Provider::NvidiaNim => models.sort_by_key(|m| nvidia_model_rank(&m.id)),
+                _ => models.sort_by_key(|m| groq_model_rank(&m.id)),
+            }
             Ok(models)
         })
     }
@@ -999,6 +1105,7 @@ async fn post_openai(
             retry_after.as_deref(),
             &body,
             api_key,
+            true,
         ));
     }
     serde_json::from_str(&body)

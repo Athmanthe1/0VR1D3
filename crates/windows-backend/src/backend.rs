@@ -308,7 +308,7 @@ impl WindowsBackend {
                 self.last_capture = None;
             }
             self.target_hwnd = Some(win.hwnd);
-            crate::safety_state::global_safety().mark_mouse_grace();
+            crate::safety_state::global_safety().mark_launch_mouse_grace();
             Ok(format!(
                 "focused window {}: {} ({})",
                 win.index, win.title, win.app
@@ -479,6 +479,39 @@ impl WindowsBackend {
         Ok(crate::uia_worker::resolve_active_dialog_hwnd(hwnd))
     }
 
+    /// After UIA Invoke/Toggle/SelectionItem succeeds, poll up to 900 ms (every 150 ms)
+    /// for either the UIA tree fingerprint or the focused element key to change before
+    /// deciding the click had no effect. Never double-fires a second `SendInput` click.
+    #[cfg(windows)]
+    fn wait_for_click_effect(
+        &mut self,
+        hwnd: isize,
+        before_fp: u64,
+        before_focus: Option<&str>,
+        cancel: &AtomicBool,
+    ) -> bool {
+        let start = Instant::now();
+        let max_wait = Duration::from_millis(900);
+        let poll = Duration::from_millis(150);
+
+        while start.elapsed() < max_wait {
+            if !sleep_interruptible(poll, cancel) {
+                break;
+            }
+            if let Ok(Some(now_focus)) = self.uia.focused_element_key(hwnd, &self.policy) {
+                if before_focus != Some(now_focus.as_str()) {
+                    return true;
+                }
+            }
+            if let Ok(snap) = self.observe() {
+                if snapshot_fingerprint(&snap) != before_fp {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     #[cfg(windows)]
     fn perform_click(
         &mut self,
@@ -500,6 +533,11 @@ impl WindowsBackend {
             Err(e) => return Outcome::Failed(e),
         };
         let before_fp = snapshot_fingerprint(snapshot);
+        let before_focus = self
+            .uia
+            .focused_element_key(hwnd, &self.policy)
+            .ok()
+            .flatten();
 
         // Right-click and double-click always require real virtual mouse input (Drive only).
         if right || double {
@@ -512,8 +550,15 @@ impl WindowsBackend {
         }
 
         // Background/UIA-first click (no mouse move, no focus theft).
+        // Never fire both UIA Invoke and a second SendInput click when UIA changed or succeeded.
         match self.uia.invoke(hwnd, &el.key, &self.policy) {
-            Ok(how) => self.finish_mutating_action(before_fp, how, cancel),
+            Ok(how) => {
+                if self.wait_for_click_effect(hwnd, before_fp, before_focus.as_deref(), cancel) {
+                    Outcome::Done(how)
+                } else {
+                    Outcome::NoChange
+                }
+            }
             Err(UiaError::Timeout(msg)) => Outcome::Unknown(msg),
             Err(UiaError::Failed(msg)) => {
                 if mode != Mode::Drive {
@@ -541,6 +586,11 @@ impl WindowsBackend {
         let Some((cx, cy)) = rect_center(rect) else {
             return Outcome::Failed("element has empty bounds".into());
         };
+        if let Some(vis) = crate::uia_worker::visible_window_rect(hwnd) {
+            if !crate::safety_state::rect_contains(&vis, cx, cy) {
+                return Outcome::Failed("element center is outside target visible window".into());
+            }
+        }
         if let Err(e) = crate::input_drive::ensure_foreground_target(hwnd) {
             return Outcome::Failed(e);
         }
@@ -706,7 +756,7 @@ impl WindowsBackend {
                     self.target_hwnd = Some(new_match.hwnd);
                     self.last_capture = None;
                     let _ = crate::uia_worker::focus_hwnd(new_match.hwnd);
-                    crate::safety_state::global_safety().mark_mouse_grace();
+                    crate::safety_state::global_safety().mark_launch_mouse_grace();
                     return Outcome::Done(format!("opened {launched_name} ({})", new_match.app));
                 }
                 // 2) Otherwise accept any newly appeared eligible window.
@@ -718,7 +768,7 @@ impl WindowsBackend {
                     self.target_hwnd = Some(new_win.hwnd);
                     self.last_capture = None;
                     let _ = crate::uia_worker::focus_hwnd(new_win.hwnd);
-                    crate::safety_state::global_safety().mark_mouse_grace();
+                    crate::safety_state::global_safety().mark_launch_mouse_grace();
                     return Outcome::Done(format!("opened {launched_name} ({})", new_win.app));
                 }
                 // 3) If the app reused an existing window, switch target and bring it forward.
@@ -731,7 +781,7 @@ impl WindowsBackend {
                     self.target_hwnd = Some(existing.hwnd);
                     self.last_capture = None;
                     let _ = crate::uia_worker::focus_hwnd(existing.hwnd);
-                    crate::safety_state::global_safety().mark_mouse_grace();
+                    crate::safety_state::global_safety().mark_launch_mouse_grace();
                     return Outcome::Done(format!(
                         "switched to {launched_name} ({})",
                         existing.app
@@ -739,7 +789,7 @@ impl WindowsBackend {
                 }
             }
         }
-        crate::safety_state::global_safety().mark_mouse_grace();
+        crate::safety_state::global_safety().mark_launch_mouse_grace();
         Outcome::Done(format!("launched {launched_name} (window not yet visible)"))
     }
 
@@ -846,11 +896,11 @@ impl WindowsBackend {
             self.last_capture = None;
             let _ = crate::uia_worker::focus_hwnd(hwnd);
             let info = self.wait_for_browser_url_handoff(hwnd, prev_title.as_deref(), url, cancel);
-            crate::safety_state::global_safety().mark_mouse_grace();
+            crate::safety_state::global_safety().mark_launch_mouse_grace();
             return Outcome::Done(format!("opened URL {url} in {} — {}", info.app, info.title));
         }
 
-        crate::safety_state::global_safety().mark_mouse_grace();
+        crate::safety_state::global_safety().mark_launch_mouse_grace();
         Outcome::Done(format!("opened URL {url}"))
     }
 
@@ -896,8 +946,18 @@ impl WindowsBackend {
             Ok(h) => h,
             Err(e) => return Outcome::Failed(e),
         };
+        if let Some(vis) = crate::uia_worker::visible_window_rect(hwnd) {
+            if !crate::safety_state::rect_contains(&vis, sx, sy) {
+                return Outcome::Failed(format!(
+                    "click point ({sx}, {sy}) is outside target visible window"
+                ));
+            }
+        }
         if let Err(e) = crate::input_drive::ensure_foreground_target(hwnd) {
             return Outcome::Failed(e);
+        }
+        if !crate::uia_worker::point_belongs_to_window(hwnd, sx, sy) {
+            return Outcome::Failed("covered".into());
         }
         match crate::input_drive::click_at(hwnd, sx, sy, false, false, cancel) {
             Ok(()) => {

@@ -41,17 +41,19 @@ pub use input_math::{
     TYPING_CHUNK_CHARS, UNICODE_CHAR_PACING_MS, VK_CHAR_PACING_MS,
 };
 pub use model::{
-    compute_overlay_layout, filter_external_hwnd, finalize_snapshot, format_overlay_label,
-    format_window_list, is_browser_app, is_placeholder_browser_title, is_url_handoff_ready,
-    sanitize_element, scale_for_dpi, snapshot_contains_text, snapshot_fingerprint,
-    target_closed_snapshot, truncate_chars, url_host_hint, window_matches_app_query, OverlayLayout,
-    VirtualDesktop, WindowInfo, MAX_ELEMENTS, MAX_NAME_CHARS, MAX_VALUE_CHARS,
+    clip_element_to_viewport, compute_overlay_layout, element_priority_tier, filter_external_hwnd,
+    finalize_snapshot, format_overlay_label, format_window_list, intersect_rects, is_browser_app,
+    is_placeholder_browser_title, is_repetitive_row_role, is_url_handoff_ready, rect_center_in,
+    sanitize_element, scale_for_dpi, select_prioritized_elements, snapshot_contains_text,
+    snapshot_fingerprint, target_closed_snapshot, truncate_chars, url_host_hint,
+    window_matches_app_query, ObservedCandidate, OverlayLayout, VirtualDesktop, WindowInfo,
+    MAX_ELEMENTS, MAX_NAME_CHARS, MAX_REPETITIVE_ROWS, MAX_VALUE_CHARS, MAX_WALK_NODES,
 };
 pub use safety_state::{
     global_safety, is_physical_keyboard_event, is_physical_mouse_event, monotonic_ms,
     rect_contains, MouseEventKind, PhysicalClickVerdict, SafetyState, APPROVAL_TIMEOUT_SECS,
     DOUBLE_ESC_WINDOW_MS, MOUSE_MOVE_GRACE_MS, MOUSE_MOVE_PAUSE_THRESHOLD_PX, MOUSE_MOVE_WINDOW_MS,
-    MOUSE_PAUSE_DEADZONE_PX, OVR1D3_EXTRA_INFO, PHYSICAL_CLICK_WINDOW_MS, VK_ESCAPE_CODE,
-    VK_PACKET_CODE,
+    MOUSE_PAUSE_DEADZONE_PX, OVR1D3_EXTRA_INFO, PHYSICAL_CLICK_WINDOW_MS,
+    POST_LAUNCH_MOUSE_GRACE_MS, VK_ESCAPE_CODE, VK_PACKET_CODE,
 };
 pub use secret_store::{default_store, target_name, MemorySecretStore, SecretStore};

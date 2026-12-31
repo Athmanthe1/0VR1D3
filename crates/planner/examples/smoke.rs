@@ -69,6 +69,7 @@ fn main() {
     for (provider, env_name) in [
         (Provider::Gemini, "GEMINI_API_KEY"),
         (Provider::Groq, "GROQ_API_KEY"),
+        (Provider::NvidiaNim, "NVIDIA_API_KEY"),
     ] {
         let Ok(raw_key) = std::env::var(env_name) else {
             println!("[SKIP] {provider}: {env_name} not set");

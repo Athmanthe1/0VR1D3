@@ -382,9 +382,9 @@ fn groq_lists_and_filters_usable_models() {
             "meta-llama/llama-4-scout-17b-16e-instruct",
             "openai/gpt-oss-120b",
             "qwen/qwen3-32b",
-            "allam-2-7b"
         ]
     );
+    assert!(!ids.contains(&"allam-2-7b"));
     assert!(!models[0].supports_vision);
     assert!(models[1].supports_vision);
 
@@ -2116,4 +2116,391 @@ fn fast_text_routing_and_vision_safe_fallback_never_send_image_array_to_text_onl
         "text-only Groq received non-string content: {content}"
     );
     assert!(content.as_str().unwrap().contains(SCREENSHOT_OMITTED_NOTE));
+}
+
+#[test]
+fn nvidia_nim_model_filtering_vision_flagging_and_404_403_model_unavailable() {
+    let srv_nim = MockServer::start(vec![
+        // 1) /models live filtering
+        MockResponse::json(
+            200,
+            "OK",
+            json!({
+                "data": [
+                    { "id": "nvidia/nv-embedqa-e5-v5" },
+                    { "id": "nvidia/llama-3.2-nv-rerankqa-1b-v2" },
+                    { "id": "nvidia/llama-3.1-nemoguard-8b-content-safety" },
+                    { "id": "nvidia/parakeet-ctc-1.1b-asr" },
+                    { "id": "black-forest-labs/flux.1-dev" },
+                    { "id": "stabilityai/stable-diffusion-xl" },
+                    { "id": "meta/llama-3.3-70b-instruct" },
+                    { "id": "qwen/qwen2.5-vl-7b-instruct" },
+                    { "id": "meta/llama-3.2-11b-vision-instruct" },
+                    { "id": "nvidia/nemotron-multimodal-1" }
+                ]
+            }),
+        ),
+        // 2) /models 403 -> still InvalidKey (bad API key)
+        MockResponse::json(
+            403,
+            "Forbidden",
+            json!({ "error": { "message": "Authorization failed" } }),
+        ),
+        // 3) /chat/completions 404 "Function not found for account" -> ModelUnavailable
+        MockResponse::json(
+            404,
+            "Not Found",
+            json!({ "detail": "Function not found for account" }),
+        ),
+        // 4) /chat/completions 403 on specific model -> ModelUnavailable
+        MockResponse::json(
+            403,
+            "Forbidden",
+            json!({ "error": { "message": "Model not enabled for account" } }),
+        ),
+    ]);
+    let conn = connector_for(&[(Provider::NvidiaNim, srv_nim.base_url.clone())]);
+    let key = ApiKey::new("nvapi-test-123456");
+
+    let models = rt()
+        .block_on(conn.list_models(Provider::NvidiaNim, &key))
+        .expect("NIM models ok");
+    let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        vec![
+            "meta/llama-3.3-70b-instruct",
+            "nvidia/nemotron-multimodal-1",
+            "meta/llama-3.2-11b-vision-instruct",
+            "qwen/qwen2.5-vl-7b-instruct",
+        ]
+    );
+    assert!(!models[0].supports_vision);
+    assert!(models[1].supports_vision);
+    assert!(models[2].supports_vision);
+    assert!(models[3].supports_vision);
+
+    // /models returning 403 stays InvalidKey.
+    assert!(matches!(
+        rt().block_on(conn.list_models(Provider::NvidiaNim, &key)),
+        Err(ConnectorError::InvalidKey(_))
+    ));
+
+    // /chat/completions returning 404 or 403 on NIM models classifies as ModelUnavailable
+    // and gets permanently disabled when run through MultiProviderPlanner.
+    assert!(matches!(
+        rt().block_on(conn.chat_once(Provider::NvidiaNim, "bad/model-404", &key, "hi")),
+        Err(ConnectorError::ModelUnavailable {
+            provider: Provider::NvidiaNim,
+            ..
+        })
+    ));
+    assert!(matches!(
+        rt().block_on(conn.chat_once(Provider::NvidiaNim, "bad/model-403", &key, "hi")),
+        Err(ConnectorError::ModelUnavailable {
+            provider: Provider::NvidiaNim,
+            ..
+        })
+    ));
+
+    let srv_nim_failover = MockServer::start(vec![
+        MockResponse::json(
+            403,
+            "Forbidden",
+            json!({ "error": { "message": "Function not enabled" } }),
+        ),
+        MockResponse::json(
+            200,
+            "OK",
+            json!({
+                "choices": [{
+                    "message": {
+                        "tool_calls": [{ "function": { "name": "list_windows", "arguments": "{}" } }]
+                    }
+                }]
+            }),
+        ),
+        MockResponse::json(
+            200,
+            "OK",
+            json!({
+                "choices": [{
+                    "message": {
+                        "tool_calls": [{ "function": { "name": "list_windows", "arguments": "{}" } }]
+                    }
+                }]
+            }),
+        ),
+    ]);
+    let conn2 = connector_for(&[(Provider::NvidiaNim, srv_nim_failover.base_url.clone())]);
+    let target = ProviderTarget::new(Provider::NvidiaNim, "restricted/model", key.clone())
+        .with_fallback_models(vec![crate::types::ModelInfo {
+            id: "meta/llama-3.3-70b-instruct".into(),
+            display_name: "meta/llama-3.3-70b-instruct".into(),
+            supports_vision: false,
+            context_window: None,
+        }]);
+    let mut planner = MultiProviderPlanner::new(conn2.clone(), target, None).unwrap();
+    let screen = sample_screen();
+    let turn = Turn {
+        goal: "list windows",
+        mode: Mode::Drive,
+        outline: &[],
+        log: &[],
+        screen: &screen,
+        image: None,
+    };
+    assert_eq!(planner.next_action(&turn).unwrap(), Action::ListWindows);
+    assert!(conn2
+        .circuit_breaker()
+        .is_permanently_disabled(Provider::NvidiaNim, "restricted/model"));
+    assert_eq!(planner.next_action(&turn).unwrap(), Action::ListWindows);
+    assert!(planner
+        .last_attempt_summary()
+        .unwrap()
+        .contains("skipped(disabled)"));
+}
+
+#[test]
+fn groq_allam_exclusion_tool_unsupported_disable_and_malformed_tool_failover() {
+    let srv_groq = MockServer::start(vec![
+        // 1) /models excludes allam-*
+        MockResponse::json(
+            200,
+            "OK",
+            json!({
+                "data": [
+                    { "id": "allam-2-7b", "active": true },
+                    { "id": "openai/gpt-oss-120b", "active": true },
+                    { "id": "openai/gpt-oss-20b", "active": true }
+                ]
+            }),
+        ),
+        // 2) Turn 1: model A returns HTTP 400 "tool calling" is not supported -> disabled permanently
+        MockResponse::json(
+            400,
+            "Bad Request",
+            json!({
+                "error": {
+                    "message": "\"tool calling\" is not supported with this model"
+                }
+            }),
+        ),
+        // 3) Turn 1: model B returns HTTP 400 Tool call validation failed (functions/finish) -> failover
+        MockResponse::json(
+            400,
+            "Bad Request",
+            json!({
+                "error": {
+                    "message": "Tool call validation failed: attempted to call tool 'functions/finish' which was not in request.tools"
+                }
+            }),
+        ),
+        // 4) Turn 1: model C succeeds!
+        MockResponse::json(
+            200,
+            "OK",
+            json!({
+                "choices": [{
+                    "message": {
+                        "tool_calls": [{ "function": { "name": "finish", "arguments": "{\"success\":true,\"summary\":\"recovered\"}" } }]
+                    }
+                }]
+            }),
+        ),
+    ]);
+
+    let conn = connector_for(&[(Provider::Groq, srv_groq.base_url.clone())]);
+    let key = ApiKey::new("gsk-test-123456");
+
+    let models = rt()
+        .block_on(conn.list_models(Provider::Groq, &key))
+        .expect("Groq models ok");
+    let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+    assert!(!ids.contains(&"allam-2-7b"));
+    assert!(ids.contains(&"openai/gpt-oss-120b"));
+    assert!(ids.contains(&"openai/gpt-oss-20b"));
+
+    let target =
+        ProviderTarget::new(Provider::Groq, "no-tools-model", key).with_fallback_models(vec![
+            crate::types::ModelInfo {
+                id: "openai/gpt-oss-20b".into(),
+                display_name: "gpt-oss-20b".into(),
+                supports_vision: false,
+                context_window: None,
+            },
+            crate::types::ModelInfo {
+                id: "openai/gpt-oss-120b".into(),
+                display_name: "gpt-oss-120b".into(),
+                supports_vision: false,
+                context_window: None,
+            },
+        ]);
+    let mut planner = MultiProviderPlanner::new(conn.clone(), target, None).unwrap();
+    let screen = sample_screen();
+    let turn = Turn {
+        goal: "finish task",
+        mode: Mode::Drive,
+        outline: &[],
+        log: &[],
+        screen: &screen,
+        image: None,
+    };
+    assert_eq!(
+        planner.next_action(&turn).unwrap(),
+        Action::Finish {
+            success: true,
+            summary: "recovered".into()
+        }
+    );
+    assert!(conn
+        .circuit_breaker()
+        .is_permanently_disabled(Provider::Groq, "no-tools-model"));
+    assert!(!conn
+        .circuit_breaker()
+        .is_permanently_disabled(Provider::Groq, "openai/gpt-oss-20b"));
+    let summary = planner.last_attempt_summary().unwrap();
+    assert!(
+        summary.contains("no-tools-model unavailable"),
+        "got: {summary}"
+    );
+    assert!(
+        summary.contains("openai/gpt-oss-20b malformed_tool"),
+        "got: {summary}"
+    );
+    assert!(summary.contains("openai/gpt-oss-120b ok"), "got: {summary}");
+}
+
+#[test]
+fn short_all_target_cooldown_waits_and_daily_quota_sidelines_long() {
+    use crate::connector::{is_daily_quota_error, DAILY_QUOTA_COOLDOWN};
+    use std::time::Duration;
+
+    // Daily quota classification checks both text and Retry-After > 10 minutes.
+    assert!(is_daily_quota_error(&ConnectorError::RateLimited {
+        provider: Provider::Gemini,
+        retry_after_secs: None,
+        retry_after_ms: None,
+        message: "Quota exceeded for requests per day".into(),
+    }));
+    assert!(is_daily_quota_error(&ConnectorError::RateLimited {
+        provider: Provider::Gemini,
+        retry_after_secs: Some(720),
+        retry_after_ms: Some(720_000),
+        message: "rate limited".into(),
+    }));
+    assert!(!is_daily_quota_error(&ConnectorError::RateLimited {
+        provider: Provider::Groq,
+        retry_after_secs: Some(2),
+        retry_after_ms: Some(2_000),
+        message: "TPM limit reached".into(),
+    }));
+
+    // Daily quota trips long cooldown (> 300s cap), while short pre-existing cooldown (<= 10s)
+    // is waited out and retried cleanly without crashing.
+    let srv_gem = MockServer::start(vec![MockResponse::json(
+        429,
+        "Too Many Requests",
+        json!({ "error": { "message": "Quota exceeded: 20 requests per day" } }),
+    )]);
+    let srv_groq = MockServer::start(vec![MockResponse::json(
+        200,
+        "OK",
+        json!({
+            "choices": [{
+                "message": {
+                    "tool_calls": [{ "function": { "name": "list_windows", "arguments": "{}" } }]
+                }
+            }]
+        }),
+    )]);
+
+    let conn = connector_for(&[
+        (Provider::Gemini, srv_gem.base_url.clone()),
+        (Provider::Groq, srv_groq.base_url.clone()),
+    ]);
+    // Pre-trip Groq on a short 180ms cooldown (simulating Tasks 9 & 10 with 2s left).
+    conn.circuit_breaker().trip(
+        Provider::Groq,
+        "openai/gpt-oss-120b",
+        Duration::from_millis(180),
+    );
+
+    let mut planner = MultiProviderPlanner::new(
+        conn.clone(),
+        ProviderTarget::new(Provider::Gemini, "gemini-4-helium", ApiKey::new("k1")),
+        Some(ProviderTarget::new(
+            Provider::Groq,
+            "openai/gpt-oss-120b",
+            ApiKey::new("k2"),
+        )),
+    )
+    .unwrap()
+    .with_prefer_fastest_text(false);
+
+    let screen = sample_screen();
+    let turn = Turn {
+        goal: "list windows",
+        mode: Mode::Drive,
+        outline: &[],
+        log: &[],
+        screen: &screen,
+        image: None,
+    };
+    let action = planner
+        .next_action(&turn)
+        .expect("should sleep out short cooldown and succeed");
+    assert_eq!(action, Action::ListWindows);
+
+    // Gemini daily quota must be on long cooldown (> 30 min remaining).
+    let gem_rem = conn
+        .circuit_breaker()
+        .remaining(Provider::Gemini, "gemini-4-helium")
+        .expect("gemini should be on daily cooldown");
+    assert!(
+        gem_rem > Duration::from_secs(1800) && gem_rem <= DAILY_QUOTA_COOLDOWN,
+        "unexpected gemini daily cooldown: {gem_rem:?}"
+    );
+}
+
+#[test]
+fn dry_run_excludes_ask_user_and_prompt_overhead_stays_compact() {
+    use crate::prompt::{
+        estimate_tokens, gemini_tools_json_for_mode, openai_tools_json_for_mode,
+        tool_specs_for_mode, SYSTEM_PROMPT,
+    };
+
+    let dry_names: Vec<&str> = tool_specs_for_mode(Mode::DryRun)
+        .into_iter()
+        .map(|s| s.name)
+        .collect();
+    assert!(!dry_names.contains(&"ask_user"));
+    assert!(dry_names.contains(&"click"));
+    assert!(dry_names.contains(&"set_text"));
+
+    let dry_openai = openai_tools_json_for_mode(Mode::DryRun);
+    assert!(!dry_openai.to_string().contains("\"ask_user\""));
+    let dry_gemini = gemini_tools_json_for_mode(Mode::DryRun);
+    assert!(!dry_gemini.to_string().contains("\"ask_user\""));
+
+    let screen = sample_screen();
+    let turn = Turn {
+        goal: "inspect active window",
+        mode: Mode::DryRun,
+        outline: &[],
+        log: &[],
+        screen: &screen,
+        image: None,
+    };
+    let msg = format_user_message(&turn, 4_000);
+    assert!(msg.contains("DryRun executes nothing"));
+
+    // Prompt + tool schemas + compact screen should stay well under Groq's 1,400-token target.
+    let full_tools_str = openai_tools_json_for_mode(Mode::Drive).to_string();
+    let overhead_tokens = estimate_tokens(SYSTEM_PROMPT) + estimate_tokens(&full_tools_str);
+    assert!(
+        overhead_tokens < 1_000,
+        "system + tool schema overhead grew too large: {overhead_tokens} tokens"
+    );
+    assert!(SYSTEM_PROMPT.contains("inspect SCREEN"));
 }

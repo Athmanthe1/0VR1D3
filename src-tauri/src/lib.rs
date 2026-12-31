@@ -785,18 +785,23 @@ fn start_task(
             .cloned()
             .unwrap_or_default();
         let prefer_fast = prefs.prefer_fastest_text;
-        let backup = Provider::ALL
+        let backups: Vec<ProviderTarget> = Provider::ALL
             .iter()
             .copied()
-            .find(|&p| p != provider)
-            .and_then(|bp| {
+            .filter(|&p| p != provider)
+            .filter_map(|bp| {
                 let bm = prefs.planner_models.get(&bp)?.clone();
                 let bv = prefs.vision_models.get(&bp).cloned();
                 let bf = prefs.live_models.get(&bp).cloned().unwrap_or_default();
                 let bk = state.read_key(bp).ok()?;
-                Some((bp, bm, bv, bf, bk))
-            });
-        (provider, model, vision, fallbacks, prefer_fast, backup)
+                Some(
+                    ProviderTarget::new(bp, bm, bk)
+                        .with_vision_model(bv)
+                        .with_fallback_models(bf),
+                )
+            })
+            .collect();
+        (provider, model, vision, fallbacks, prefer_fast, backups)
     };
 
     let primary_key = state.read_key(primary_provider)?;
@@ -805,11 +810,13 @@ fn start_task(
         .with_vision_model(primary_vision)
         .with_fallback_models(primary_fallbacks);
 
-    let backup_target = backup_info.map(|(bp, bm, bv, bf, bk)| {
-        ProviderTarget::new(bp, bm, bk)
-            .with_vision_model(bv)
-            .with_fallback_models(bf)
-    });
+    let mut backup_targets = backup_info;
+    let backup_target = if backup_targets.is_empty() {
+        None
+    } else {
+        Some(backup_targets.remove(0))
+    };
+    let extra_backups = backup_targets;
 
     // Read raw secret values strictly to scrub accidental echoes before writing history.jsonl.
     let mut secret_scrub_bufs = Vec::new();
@@ -870,6 +877,7 @@ fn start_task(
             let mut planner =
                 match MultiProviderPlanner::new(connector, primary_target, backup_target) {
                     Ok(p) => p
+                        .with_extra_backups(extra_backups)
                         .with_prefer_fastest_text(prefer_fastest_text)
                         .with_cancel_check(Arc::new(|| global_safety().is_cancelled())),
                     Err(e) => {

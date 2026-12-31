@@ -20,12 +20,16 @@ pub const PRIMARY_TIMEOUT_WITH_BACKUP: Duration = Duration::from_secs(8);
 pub const SINGLE_PROVIDER_TIMEOUT: Duration = Duration::from_secs(30);
 /// Default cooldown applied to a `(provider, model)` target after Timeout / 5xx / 429.
 pub const CIRCUIT_BREAKER_COOLDOWN: Duration = Duration::from_secs(90);
-/// Upper cap on provider-supplied `Retry-After` cooldown durations.
+/// Upper cap on transient provider-supplied `Retry-After` cooldown durations.
 pub const MAX_CIRCUIT_BREAKER_COOLDOWN: Duration = Duration::from_secs(300);
-/// Maximum short `Retry-After` duration to sleep and retry once when all candidates are rate-limited.
-pub const SHORT_RETRY_MAX: Duration = Duration::from_secs(5);
+/// Long cooldown applied to a model that hit a daily quota limit (`requests per day` or `Retry-After > 10 min`).
+pub const DAILY_QUOTA_COOLDOWN: Duration = Duration::from_secs(3_600);
+/// Threshold above which a `Retry-After` header is treated as a daily quota limit.
+pub const DAILY_QUOTA_RETRY_AFTER_SECS: u64 = 600;
+/// Maximum short `Retry-After` / cooldown duration to sleep and retry when all candidates are cooling down.
+pub const SHORT_RETRY_MAX: Duration = Duration::from_secs(10);
 /// Maximum number of fallback models tried per provider chain.
-pub const MAX_FALLBACK_MODELS_PER_PROVIDER: usize = 4;
+pub const MAX_FALLBACK_MODELS_PER_PROVIDER: usize = 10;
 
 static RUSTLS_INIT: Once = Once::new();
 
@@ -43,6 +47,7 @@ fn ensure_rustls_provider() {
 #[derive(Clone, Default)]
 pub struct CircuitBreaker {
     cooldowns: Arc<Mutex<HashMap<(Provider, String), Instant>>>,
+    permanently_disabled: Arc<Mutex<HashSet<(Provider, String)>>>,
 }
 
 impl CircuitBreaker {
@@ -50,7 +55,7 @@ impl CircuitBreaker {
         Self::default()
     }
 
-    /// Put `(provider, model)` into cooldown for `duration`.
+    /// Put `(provider, model)` into transient cooldown for `duration` (clamped at 300s).
     pub fn trip(&self, provider: Provider, model: &str, duration: Duration) {
         let clamped = duration.min(MAX_CIRCUIT_BREAKER_COOLDOWN);
         if clamped.is_zero() {
@@ -61,14 +66,45 @@ impl CircuitBreaker {
         }
     }
 
-    /// Clear any active cooldown for `(provider, model)` after a successful response.
+    /// Put `(provider, model)` into long cooldown (e.g. 1 hour for daily quota limits)
+    /// without clamping to `MAX_CIRCUIT_BREAKER_COOLDOWN`.
+    pub fn trip_long(&self, provider: Provider, model: &str, duration: Duration) {
+        if duration.is_zero() {
+            return;
+        }
+        if let Ok(mut map) = self.cooldowns.lock() {
+            map.insert((provider, model.to_string()), Instant::now() + duration);
+        }
+    }
+
+    /// Permanently disable `(provider, model)` for the remainder of the session
+    /// (e.g., HTTP 404, NVIDIA NIM 403, Gemini `limit: 0`, or unsupported tool calling).
+    pub fn disable_permanently(&self, provider: Provider, model: &str) {
+        let key = (provider, model.to_string());
+        if let Ok(mut set) = self.permanently_disabled.lock() {
+            set.insert(key.clone());
+        }
+        if let Ok(mut map) = self.cooldowns.lock() {
+            map.remove(&key);
+        }
+    }
+
+    /// Returns `true` when `(provider, model)` is permanently disabled for this session.
+    pub fn is_permanently_disabled(&self, provider: Provider, model: &str) -> bool {
+        self.permanently_disabled
+            .lock()
+            .map(|set| set.contains(&(provider, model.to_string())))
+            .unwrap_or(false)
+    }
+
+    /// Clear any active temporary cooldown for `(provider, model)` after a successful response.
     pub fn record_success(&self, provider: Provider, model: &str) {
         if let Ok(mut map) = self.cooldowns.lock() {
             map.remove(&(provider, model.to_string()));
         }
     }
 
-    /// Remaining cooldown duration if `(provider, model)` is currently tripped.
+    /// Remaining cooldown duration if `(provider, model)` is currently in temporary cooldown.
     pub fn remaining(&self, provider: Provider, model: &str) -> Option<Duration> {
         let now = Instant::now();
         let mut map = self.cooldowns.lock().ok()?;
@@ -83,9 +119,9 @@ impl CircuitBreaker {
         }
     }
 
-    /// Returns `true` when `(provider, model)` is currently in cooldown.
+    /// Returns `true` when `(provider, model)` is currently disabled or in cooldown.
     pub fn is_open(&self, provider: Provider, model: &str) -> bool {
-        self.remaining(provider, model).is_some()
+        self.is_permanently_disabled(provider, model) || self.remaining(provider, model).is_some()
     }
 }
 
@@ -105,11 +141,12 @@ pub struct Connector {
     client: Client,
     gemini: GeminiBackend,
     groq: OpenAiCompatBackend,
+    nvidia_nim: OpenAiCompatBackend,
     breaker: CircuitBreaker,
 }
 
 impl Connector {
-    /// Construct a connector targeting the official Gemini and Groq HTTPS endpoints.
+    /// Construct a connector targeting the official Gemini, Groq, and NVIDIA NIM HTTPS endpoints.
     pub fn new() -> Result<Self, ConnectorError> {
         Self::with_base_urls(&HashMap::new())
     }
@@ -139,11 +176,16 @@ impl Connector {
             .get(&Provider::Groq)
             .map(String::as_str)
             .unwrap_or_else(|| Provider::Groq.default_base_url());
+        let nvidia_url = overrides
+            .get(&Provider::NvidiaNim)
+            .map(String::as_str)
+            .unwrap_or_else(|| Provider::NvidiaNim.default_base_url());
 
         Ok(Self {
             client,
             gemini: GeminiBackend::new(gemini_url),
             groq: OpenAiCompatBackend::new(Provider::Groq, groq_url),
+            nvidia_nim: OpenAiCompatBackend::new(Provider::NvidiaNim, nvidia_url),
             breaker: CircuitBreaker::new(),
         })
     }
@@ -157,6 +199,7 @@ impl Connector {
         match provider {
             Provider::Gemini => &self.gemini,
             Provider::Groq => &self.groq,
+            Provider::NvidiaNim => &self.nvidia_nim,
         }
     }
 
@@ -331,8 +374,56 @@ fn is_failover_error(err: &ConnectorError) -> bool {
         ConnectorError::RateLimited { .. }
             | ConnectorError::ServiceUnavailable { .. }
             | ConnectorError::ModelUnavailable { .. }
+            | ConnectorError::MalformedToolCall { .. }
             | ConnectorError::Network(_)
     )
+}
+
+/// Returns `true` when a rate-limit error reflects a daily quota cap (`requests per day`
+/// or `Retry-After > 10 minutes`) so the model is sidelined for `DAILY_QUOTA_COOLDOWN`.
+pub fn is_daily_quota_error(err: &ConnectorError) -> bool {
+    match err {
+        ConnectorError::RateLimited {
+            retry_after_secs,
+            message,
+            ..
+        } => {
+            if retry_after_secs.is_some_and(|s| s > DAILY_QUOTA_RETRY_AFTER_SECS) {
+                return true;
+            }
+            let lower = message.to_ascii_lowercase();
+            lower.contains("requests per day")
+                || lower.contains("per day")
+                || lower.contains("daily")
+                || lower.contains("perday")
+        }
+        _ => false,
+    }
+}
+
+fn record_error_on_breaker(
+    breaker: &CircuitBreaker,
+    provider: Provider,
+    model: &str,
+    err: &ConnectorError,
+    default_cooldown: Duration,
+) {
+    match err {
+        ConnectorError::ModelUnavailable { .. } => {
+            breaker.disable_permanently(provider, model);
+        }
+        ConnectorError::MalformedToolCall { .. } => {
+            // Retryable hallucination: do not poison or disable the model.
+        }
+        _ if is_daily_quota_error(err) => {
+            breaker.trip_long(provider, model, DAILY_QUOTA_COOLDOWN);
+        }
+        _ => {
+            if let Some(cd) = cooldown_for_error(err, default_cooldown) {
+                breaker.trip(provider, model, cd);
+            }
+        }
+    }
 }
 
 fn cooldown_for_error(err: &ConnectorError, default_cooldown: Duration) -> Option<Duration> {
@@ -379,6 +470,7 @@ fn rate_limit_retry_after(err: &ConnectorError) -> Option<Duration> {
 
 fn classify_attempt_error(err: &ConnectorError) -> &'static str {
     match err {
+        ConnectorError::RateLimited { .. } if is_daily_quota_error(err) => "429(daily)",
         ConnectorError::RateLimited { .. } => "429",
         ConnectorError::ServiceUnavailable { status: 500, .. } => "500",
         ConnectorError::ServiceUnavailable { status: 502, .. } => "502",
@@ -389,6 +481,7 @@ fn classify_attempt_error(err: &ConnectorError) -> &'static str {
         ConnectorError::Network(msg) if has_error_tag(msg, "timeout") => "timeout",
         ConnectorError::Network(_) => "net_err",
         ConnectorError::ModelUnavailable { .. } => "unavailable",
+        ConnectorError::MalformedToolCall { .. } => "malformed_tool",
         ConnectorError::InvalidKey(_) => "auth_err",
         ConnectorError::NoToolCall(_) => "no_tool",
         ConnectorError::UnknownTool(_) => "bad_tool",
@@ -510,13 +603,15 @@ fn sleep_checking_cancel(
     }
 }
 
-/// Synchronous `exec_core::engine::Planner` backed by primary + optional backup provider,
-/// multi-model fallback chains, per-target circuit breaker cooldowns, vision-safe routing,
-/// fast text routing, and short `Retry-After` (`<= 5s`) single retry.
+/// Synchronous `exec_core::engine::Planner` backed by primary + backup provider pool
+/// (Gemini, Groq, NVIDIA NIM), multi-model fallback chains, per-target circuit breaker
+/// cooldowns, permanent session skip on unavailable models, vision-safe routing, fast text
+/// routing, malformed-tool-call recovery, and short cooldown (`<= 10s`) wait-and-retry.
 pub struct MultiProviderPlanner {
     connector: Connector,
     primary: ProviderTarget,
     backup: Option<ProviderTarget>,
+    extra_backups: Vec<ProviderTarget>,
     primary_timeout: Duration,
     backup_timeout: Duration,
     cooldown: Duration,
@@ -561,6 +656,7 @@ impl MultiProviderPlanner {
             connector,
             primary,
             backup,
+            extra_backups: Vec::new(),
             primary_timeout,
             backup_timeout,
             cooldown: CIRCUIT_BREAKER_COOLDOWN,
@@ -571,20 +667,29 @@ impl MultiProviderPlanner {
         })
     }
 
+    /// Attach additional backup providers (e.g., NVIDIA NIM alongside Gemini and Groq).
+    pub fn with_extra_backups(mut self, backups: Vec<ProviderTarget>) -> Self {
+        if !backups.is_empty() {
+            self.primary_timeout = self.primary_timeout.min(PRIMARY_TIMEOUT_WITH_BACKUP);
+        }
+        self.extra_backups = backups;
+        self
+    }
+
     /// Override the circuit-breaker cooldown duration (useful for deterministic tests).
     pub fn with_cooldown(mut self, cooldown: Duration) -> Self {
         self.cooldown = cooldown;
         self
     }
 
-    /// Enable or disable routing text-only turns to Groq first when both Groq & Gemini are configured.
+    /// Enable or disable routing text-only turns to Groq first when configured.
     /// Defaults to `true`.
     pub fn with_prefer_fastest_text(mut self, prefer: bool) -> Self {
         self.prefer_fastest_text = prefer;
         self
     }
 
-    /// Attach a cancellation callback polled every 100 ms during short `Retry-After` sleeps.
+    /// Attach a cancellation callback polled every 100 ms during short cooldown sleeps.
     pub fn with_cancel_check(mut self, cancel_check: Arc<dyn Fn() -> bool + Send + Sync>) -> Self {
         self.cancel_check = Some(cancel_check);
         self
@@ -598,50 +703,34 @@ impl MultiProviderPlanner {
         self.backup_timeout
     }
 
-    fn has_groq_and_gemini(&self) -> bool {
-        let Some(ref b) = self.backup else {
-            return false;
-        };
-        matches!(
-            (self.primary.provider, b.provider),
-            (Provider::Gemini, Provider::Groq) | (Provider::Groq, Provider::Gemini)
-        )
+    fn all_targets(&self) -> Vec<&ProviderTarget> {
+        let mut list = vec![&self.primary];
+        if let Some(ref b) = self.backup {
+            list.push(b);
+        }
+        for extra in &self.extra_backups {
+            list.push(extra);
+        }
+        list
     }
 
-    /// Build the ordered candidate list for this turn (separate text vs. vision routing).
+    /// Build the ordered candidate list across all configured providers (separate text vs. vision routing).
     fn build_candidates(&self, has_image: bool) -> Vec<Candidate> {
+        let mut targets = self.all_targets();
+        if !has_image && self.prefer_fastest_text {
+            // Text-only turns: move fast Groq to the front while preserving relative order of others.
+            targets.sort_by_key(|t| if t.provider == Provider::Groq { 0 } else { 1 });
+        } else if has_image {
+            // Vision turns: move Gemini multimodal models to the front, then others.
+            targets.sort_by_key(|t| if t.provider == Provider::Gemini { 0 } else { 1 });
+        }
+
         let mut out = Vec::new();
         let mut seen = HashSet::new();
 
-        let (first, second) = match self.backup {
-            Some(ref b) => {
-                if !has_image && self.prefer_fastest_text && self.has_groq_and_gemini() {
-                    // Text-only turn: prefer fast Groq (~500 ms) ahead of Gemini.
-                    if self.primary.provider == Provider::Groq {
-                        (&self.primary, Some(b))
-                    } else {
-                        (b, Some(&self.primary))
-                    }
-                } else if has_image && self.has_groq_and_gemini() {
-                    // Vision turn: prefer Gemini multimodal models ahead of Groq.
-                    if self.primary.provider == Provider::Gemini {
-                        (&self.primary, Some(b))
-                    } else {
-                        (b, Some(&self.primary))
-                    }
-                } else {
-                    (&self.primary, Some(b))
-                }
-            }
-            None => (&self.primary, None),
-        };
-
         if !has_image {
-            for c in expand_provider_text_candidates(first) {
-                push_unique(&mut out, &mut seen, c);
-            }
-            if let Some(s) = second {
-                for c in expand_provider_text_candidates(s) {
+            for t in targets {
+                for c in expand_provider_text_candidates(t) {
                     push_unique(&mut out, &mut seen, c);
                 }
             }
@@ -649,15 +738,15 @@ impl MultiProviderPlanner {
         }
 
         // Vision turn: ALL vision-capable candidates first, then text-only fallbacks.
-        let (v1, t1) = expand_provider_vision_candidates(first);
-        let (v2, t2) = match second {
-            Some(s) => expand_provider_vision_candidates(s),
-            None => (Vec::new(), Vec::new()),
-        };
-        for c in v1.into_iter().chain(v2) {
-            push_unique(&mut out, &mut seen, c);
+        let mut text_fallbacks = Vec::new();
+        for t in targets {
+            let (vis, txt) = expand_provider_vision_candidates(t);
+            for c in vis {
+                push_unique(&mut out, &mut seen, c);
+            }
+            text_fallbacks.extend(txt);
         }
-        for c in t1.into_iter().chain(t2) {
+        for c in text_fallbacks {
             push_unique(&mut out, &mut seen, c);
         }
         out
@@ -683,9 +772,13 @@ impl Planner for MultiProviderPlanner {
                     return lines;
                 }
                 Err(err) if is_failover_error(&err) => {
-                    if let Some(cd) = cooldown_for_error(&err, self.cooldown) {
-                        self.connector.breaker.trip(cand.provider, &cand.model, cd);
-                    }
+                    record_error_on_breaker(
+                        &self.connector.breaker,
+                        cand.provider,
+                        &cand.model,
+                        &err,
+                        self.cooldown,
+                    );
                 }
                 Err(_) => return Vec::new(),
             }
@@ -696,16 +789,29 @@ impl Planner for MultiProviderPlanner {
     fn next_action(&mut self, turn: &Turn<'_>) -> Result<Action, String> {
         let has_image = turn.image.is_some();
         let candidates = self.build_candidates(has_image);
-        let mut log_parts = Vec::with_capacity(candidates.len() + 1);
+        let mut log_parts = Vec::with_capacity(candidates.len() + 2);
         let mut last_err: Option<ConnectorError> = None;
         let mut shortest_retry: Option<(Duration, Candidate)> = None;
-        let mut all_rate_limited = true;
+        let mut malformed_candidate: Option<Candidate> = None;
+        let mut all_transient_or_rate = true;
         let mut attempted_any = false;
 
-        // Pre-filter healthy candidates; record skipped cooling-down entries with 0 ms overhead.
+        // Pre-filter healthy candidates; record skipped disabled/cooling-down entries with 0 ms overhead.
         let mut healthy = Vec::with_capacity(candidates.len());
         let mut shortest_cooling: Option<(Duration, Candidate)> = None;
         for cand in candidates {
+            if self
+                .connector
+                .breaker
+                .is_permanently_disabled(cand.provider, &cand.model)
+            {
+                log_parts.push(format!(
+                    "{}/{} skipped(disabled)",
+                    cand.provider.as_str(),
+                    cand.model
+                ));
+                continue;
+            }
             if let Some(rem) = self.connector.breaker.remaining(cand.provider, &cand.model) {
                 log_parts.push(format!(
                     "{}/{} skipped(cd {}s)",
@@ -775,17 +881,35 @@ impl Planner for MultiProviderPlanner {
                         cand.model,
                         classify_attempt_error(&err)
                     ));
-                    if let Some(cd) = cooldown_for_error(&err, self.cooldown) {
-                        self.connector.breaker.trip(cand.provider, &cand.model, cd);
-                    }
-                    if matches!(err, ConnectorError::RateLimited { .. }) {
-                        if let Some(wait) = rate_limit_retry_after(&err) {
-                            if shortest_retry.as_ref().is_none_or(|(best, _)| wait < *best) {
-                                shortest_retry = Some((wait, cand));
+                    record_error_on_breaker(
+                        &self.connector.breaker,
+                        cand.provider,
+                        &cand.model,
+                        &err,
+                        self.cooldown,
+                    );
+                    match &err {
+                        ConnectorError::RateLimited { .. } if !is_daily_quota_error(&err) => {
+                            if let Some(wait) = rate_limit_retry_after(&err) {
+                                if shortest_retry.as_ref().is_none_or(|(best, _)| wait < *best) {
+                                    shortest_retry = Some((wait, cand));
+                                }
                             }
                         }
-                    } else {
-                        all_rate_limited = false;
+                        ConnectorError::MalformedToolCall { .. } => {
+                            if malformed_candidate.is_none() {
+                                malformed_candidate = Some(cand);
+                            }
+                        }
+                        ConnectorError::ModelUnavailable { .. } => {
+                            // Disabled permanently; do not count against waiting out short cooldowns.
+                        }
+                        _ if is_daily_quota_error(&err) => {
+                            // Long daily cooldown; do not sleep for it.
+                        }
+                        _ => {
+                            all_transient_or_rate = false;
+                        }
                     }
                     last_err = Some(err);
                 }
@@ -804,28 +928,32 @@ impl Planner for MultiProviderPlanner {
             }
         }
 
-        // If all candidates are temporarily rate-limited with a short Retry-After <= 5s,
-        // sleep (checking cancel every 100 ms) and retry the shortest-wait candidate once.
-        let retry_target = if all_rate_limited {
-            shortest_retry.or_else(|| {
+        // If every healthy tool-capable target is temporarily on a short cooldown (<= 10s),
+        // sleep checking `cancel` every 100 ms and retry the shortest-wait target once.
+        let retry_target = if all_transient_or_rate {
+            shortest_retry.or(shortest_cooling).or_else(|| {
                 if !attempted_any {
-                    shortest_cooling
-                } else {
                     None
+                } else {
+                    malformed_candidate.map(|c| (Duration::ZERO, c))
                 }
             })
         } else {
-            None
+            malformed_candidate.map(|c| (Duration::ZERO, c))
         };
 
         if let Some((wait, cand)) = retry_target {
             if wait <= SHORT_RETRY_MAX {
-                log_parts.push(format!("retry_wait {}ms", wait.as_millis()));
-                if !sleep_checking_cancel(wait, self.cancel_check.as_ref()) {
-                    let summary = log_parts.join(" -> ");
-                    eprintln!("[0VR1D3] planner: {summary} -> cancelled");
-                    self.last_attempts = Some(summary);
-                    return Err("stopped by user".into());
+                if !wait.is_zero() {
+                    log_parts.push(format!("retry_wait {}ms", wait.as_millis()));
+                    if !sleep_checking_cancel(wait, self.cancel_check.as_ref()) {
+                        let summary = log_parts.join(" -> ");
+                        eprintln!("[0VR1D3] planner: {summary} -> cancelled");
+                        self.last_attempts = Some(summary);
+                        return Err("stopped by user".into());
+                    }
+                } else {
+                    log_parts.push("retry_malformed".into());
                 }
                 let allow_vision = has_image && cand.supports_vision;
                 let start = Instant::now();
@@ -862,9 +990,13 @@ impl Planner for MultiProviderPlanner {
                             cand.model,
                             classify_attempt_error(&err)
                         ));
-                        if let Some(cd) = cooldown_for_error(&err, self.cooldown) {
-                            self.connector.breaker.trip(cand.provider, &cand.model, cd);
-                        }
+                        record_error_on_breaker(
+                            &self.connector.breaker,
+                            cand.provider,
+                            &cand.model,
+                            &err,
+                            self.cooldown,
+                        );
                         last_err = Some(err);
                     }
                 }
@@ -876,11 +1008,13 @@ impl Planner for MultiProviderPlanner {
         self.last_attempts = Some(summary);
 
         match last_err {
-            Some(err) if total_healthy <= 1 && self.backup.is_none() => {
+            Some(err)
+                if total_healthy <= 1 && self.backup.is_none() && self.extra_backups.is_empty() =>
+            {
                 Err(format!("{err} (no backup provider configured)"))
             }
             Some(err) => Err(err.to_string()),
-            None => Err("all configured models are temporarily in cooldown".into()),
+            None => Err("all configured models are temporarily in cooldown or unavailable".into()),
         }
     }
 

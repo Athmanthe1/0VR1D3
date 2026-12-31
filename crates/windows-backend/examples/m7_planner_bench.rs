@@ -219,6 +219,7 @@ mod bench {
         let env_name = match provider {
             Provider::Gemini => "GEMINI_API_KEY",
             Provider::Groq => "GROQ_API_KEY",
+            Provider::NvidiaNim => "NVIDIA_API_KEY",
         };
         if let Ok(val) = env::var(env_name) {
             let trimmed = val.trim();
@@ -274,7 +275,15 @@ mod bench {
             vision_model.as_deref().unwrap_or("none")
         );
 
-        for candidate in models.iter().take(5) {
+        let mut selected_planner: Option<planner::ModelInfo> = None;
+        for candidate in models.iter().take(15) {
+            if connector
+                .circuit_breaker()
+                .is_permanently_disabled(provider, &candidate.id)
+            {
+                eprintln!("  skipping {}: already marked unavailable", candidate.id);
+                continue;
+            }
             let probe = rt.block_on(connector.chat_once(
                 provider,
                 &candidate.id,
@@ -284,20 +293,37 @@ mod bench {
             match probe {
                 Ok(_) => {
                     println!(
-                        "  {} selected planner={} vision={}",
+                        "  {} probe ok: {} (vision={})",
                         provider.display_name(),
                         candidate.id,
-                        vision_model.as_deref().unwrap_or(&candidate.id)
+                        candidate.supports_vision
                     );
-                    return Some(
-                        ProviderTarget::new(provider, candidate.id.clone(), api_key)
-                            .with_supports_vision(candidate.supports_vision)
-                            .with_vision_model(vision_model)
-                            .with_fallback_models(models.clone()),
-                    );
+                    if selected_planner.is_none() {
+                        selected_planner = Some(candidate.clone());
+                    }
+                    // For Gemini, keep probing up to 15 models so multiple healthy free-tier
+                    // flash models are confirmed active? Return on first healthy model for
+                    // Groq/NIM to save probe latency; for Gemini stop once we have 1 healthy
+                    // primary and keep all remaining non-disabled models in fallback_models.
+                    break;
                 }
                 Err(ConnectorError::ModelUnavailable { message, .. }) => {
+                    connector
+                        .circuit_breaker()
+                        .disable_permanently(provider, &candidate.id);
                     eprintln!("  skipping {}: unavailable ({message})", candidate.id);
+                }
+                Err(ref err @ ConnectorError::RateLimited { ref message, .. }) => {
+                    if planner::connector::is_daily_quota_error(err) {
+                        connector.circuit_breaker().trip_long(
+                            provider,
+                            &candidate.id,
+                            planner::connector::DAILY_QUOTA_COOLDOWN,
+                        );
+                        eprintln!("  skipping {}: daily quota ({message})", candidate.id);
+                    } else {
+                        eprintln!("  skipping {}: rate limited ({message})", candidate.id);
+                    }
                 }
                 Err(ConnectorError::Network(msg)) => {
                     eprintln!("  skipping {}: network ({msg})", candidate.id);
@@ -307,7 +333,27 @@ mod bench {
                 }
             }
         }
-        None
+        let chosen = selected_planner?;
+        println!(
+            "  {} selected planner={} vision={}",
+            provider.display_name(),
+            chosen.id,
+            vision_model.as_deref().unwrap_or(&chosen.id)
+        );
+        let healthy_fallbacks: Vec<planner::ModelInfo> = models
+            .into_iter()
+            .filter(|m| {
+                !connector
+                    .circuit_breaker()
+                    .is_permanently_disabled(provider, &m.id)
+            })
+            .collect();
+        Some(
+            ProviderTarget::new(provider, chosen.id, api_key)
+                .with_supports_vision(chosen.supports_vision)
+                .with_vision_model(vision_model)
+                .with_fallback_models(healthy_fallbacks),
+        )
     }
 
     fn parse_args() -> (Option<usize>, Option<Provider>) {
@@ -329,6 +375,7 @@ mod bench {
                     preferred_provider = match args[i + 1].to_ascii_lowercase().as_str() {
                         "gemini" => Some(Provider::Gemini),
                         "groq" => Some(Provider::Groq),
+                        "nvidia_nim" | "nvidia" | "nim" => Some(Provider::NvidiaNim),
                         _ => None,
                     };
                     i += 1;
@@ -354,13 +401,37 @@ mod bench {
     }
 
     fn ensure_dry_run_target_hwnd(cfg: &PolicyConfig) -> Option<isize> {
-        if let Some(hwnd) = find_pre_target_hwnd("notepad") {
-            return Some(hwnd);
+        // Dismiss any lingering popup/menu (e.g., "Pop-upHost" from Task 3 Guide click)
+        // before targeting the normal Notepad editor window.
+        if let Some(notepad_hwnd) = find_pre_target_hwnd("notepad") {
+            let _ = windows_backend::focus_window_hwnd(notepad_hwnd);
+            let fg_class = windows_backend::uia_worker::window_class_for_hwnd(
+                windows_backend::capture_foreground_external_hwnd().unwrap_or(0),
+            );
+            let active_hwnd = windows_backend::uia_worker::resolve_active_dialog_hwnd(notepad_hwnd);
+            let active_class = windows_backend::uia_worker::window_class_for_hwnd(active_hwnd);
+            if fg_class.contains("Popup")
+                || fg_class.contains("Pop-up")
+                || active_class.contains("Popup")
+                || active_class.contains("Pop-up")
+                || active_hwnd != notepad_hwnd
+            {
+                let cancel = std::sync::atomic::AtomicBool::new(false);
+                let _ =
+                    windows_backend::input_drive::press_key_chord(notepad_hwnd, "escape", &cancel);
+                std::thread::sleep(Duration::from_millis(150));
+            }
+            let _ = windows_backend::focus_window_hwnd(notepad_hwnd);
+            return Some(notepad_hwnd);
         }
         if let Ok(windows) = list_desktop_windows() {
             if let Some(win) = windows.into_iter().find(|w| {
-                !w.own_window && !w.elevated && !windows_backend::model::is_window_blocked(w, cfg)
+                !w.own_window
+                    && !w.elevated
+                    && !w.title.contains("Pop-up")
+                    && !windows_backend::model::is_window_blocked(w, cfg)
             }) {
+                let _ = windows_backend::focus_window_hwnd(win.hwnd);
                 return Some(win.hwnd);
             }
         }
@@ -369,6 +440,7 @@ mod bench {
         while Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(200));
             if let Some(hwnd) = find_pre_target_hwnd("notepad") {
+                let _ = windows_backend::focus_window_hwnd(hwnd);
                 return Some(hwnd);
             }
         }
@@ -401,8 +473,9 @@ mod bench {
             .expect("tokio runtime");
 
         let order = match preferred_provider {
-            Some(Provider::Groq) => [Provider::Groq, Provider::Gemini],
-            _ => [Provider::Gemini, Provider::Groq],
+            Some(Provider::Groq) => [Provider::Groq, Provider::Gemini, Provider::NvidiaNim],
+            Some(Provider::NvidiaNim) => [Provider::NvidiaNim, Provider::Gemini, Provider::Groq],
+            _ => [Provider::Gemini, Provider::Groq, Provider::NvidiaNim],
         };
 
         let mut targets = Vec::new();
@@ -416,21 +489,36 @@ mod bench {
         drop(rt);
 
         if targets.is_empty() {
-            eprintln!("ERROR: no working Gemini or Groq API key/model available.");
-            eprintln!("Set GEMINI_API_KEY / GROQ_API_KEY or save them in 0VR1D3 Settings.");
+            eprintln!("ERROR: no working Gemini, Groq, or NVIDIA NIM API key/model available.");
+            eprintln!("Set GEMINI_API_KEY / GROQ_API_KEY / NVIDIA_API_KEY or save them in 0VR1D3 Settings.");
             std::process::exit(1);
         }
 
         let primary = targets.remove(0);
-        let backup = targets.into_iter().next();
+        let backup = if targets.is_empty() {
+            None
+        } else {
+            Some(targets.remove(0))
+        };
+        let extra_backups = targets;
+        let backup_summary = {
+            let mut names = Vec::new();
+            if let Some(ref b) = backup {
+                names.push(format!("{}/{}", b.provider.as_str(), b.model));
+            }
+            for e in &extra_backups {
+                names.push(format!("{}/{}", e.provider.as_str(), e.model));
+            }
+            if names.is_empty() {
+                "none".into()
+            } else {
+                names.join(", ")
+            }
+        };
         println!(
-            "\nPrimary: {}/{} | Backup: {}",
+            "\nPrimary: {}/{} | Backups: {backup_summary}",
             primary.provider.as_str(),
             primary.model,
-            backup
-                .as_ref()
-                .map(|b| format!("{}/{}", b.provider.as_str(), b.model))
-                .unwrap_or_else(|| "none".into())
         );
 
         let selected: Vec<&BenchTask> = TASKS
@@ -461,9 +549,9 @@ mod bench {
             let mut planner =
                 match MultiProviderPlanner::new(connector.clone(), primary.clone(), backup.clone())
                 {
-                    Ok(p) => {
-                        p.with_cancel_check(std::sync::Arc::new(|| global_safety().is_cancelled()))
-                    }
+                    Ok(p) => p
+                        .with_extra_backups(extra_backups.clone())
+                        .with_cancel_check(std::sync::Arc::new(|| global_safety().is_cancelled())),
                     Err(e) => {
                         results.push(BenchResult {
                             id: task.id,

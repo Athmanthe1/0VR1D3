@@ -5,14 +5,16 @@ use std::fmt;
 use thiserror::Error;
 use zeroize::{Zeroize, Zeroizing};
 
-/// Supported LLM providers for Step 3.
+/// Supported LLM providers.
 ///
-/// NVIDIA NIM and OpenRouter plug into `OpenAiCompatBackend` in Step 10.
+/// OpenRouter plugs into `OpenAiCompatBackend` in Step 10.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Provider {
     Gemini,
     Groq,
+    #[serde(rename = "nvidia_nim")]
+    NvidiaNim,
 }
 
 impl Provider {
@@ -21,6 +23,7 @@ impl Provider {
         match self {
             Provider::Gemini => "gemini",
             Provider::Groq => "groq",
+            Provider::NvidiaNim => "nvidia_nim",
         }
     }
 
@@ -29,6 +32,7 @@ impl Provider {
         match self {
             Provider::Gemini => "Gemini",
             Provider::Groq => "Groq",
+            Provider::NvidiaNim => "NVIDIA NIM",
         }
     }
 
@@ -37,11 +41,12 @@ impl Provider {
         match self {
             Provider::Gemini => "https://generativelanguage.googleapis.com/v1beta",
             Provider::Groq => "https://api.groq.com/openai/v1",
+            Provider::NvidiaNim => "https://integrate.api.nvidia.com/v1",
         }
     }
 
-    /// All providers enabled in Step 3.
-    pub const ALL: &'static [Provider] = &[Provider::Gemini, Provider::Groq];
+    /// All currently enabled providers.
+    pub const ALL: &'static [Provider] = &[Provider::Gemini, Provider::Groq, Provider::NvidiaNim];
 }
 
 impl fmt::Display for Provider {
@@ -210,6 +215,9 @@ pub enum ConnectorError {
 
     #[error("{provider} model unavailable: {message}")]
     ModelUnavailable { provider: Provider, message: String },
+
+    #[error("{provider} malformed tool call: {message}")]
+    MalformedToolCall { provider: Provider, message: String },
 
     #[error("Unexpected provider response: {0}")]
     BadResponse(String),

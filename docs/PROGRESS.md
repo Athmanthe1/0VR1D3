@@ -449,3 +449,31 @@ First Windows M7 run scored `4/10` (with real WhatsApp navigation working) and s
   - Added 6 unit tests: 3 in `safety_state.rs` (injected move anchor update & zero-delta ignore, 36px/300ms sliding window, 350ms grace window preserving clicks/keys/`Esc ×2`, pause reason diagnostics) + 3 in `planner/src/tests.rs` (HTTP 500/502/503/504/529 + circuit breaker cooldown skip, short `Retry-After` parser + single retry, fast text routing + vision-safe string fallback) + URL handoff assertions in `model.rs`.
 - `npx tsc --noEmit`: **PASS** (`No errors found`)
 - `npm run build`: **PASS** (`vite v8.4.6` built in `214ms`; `dist/assets/index-CC8SPUZw.js 369.03 kB`)
+
+### Step 7 Round-3 Fixes (M7 v2 Pool, Groq Recovery & Gmail UIA)
+M7 v2 reached `6/10` (`1.6s–8.5s` per task). Fixed the remaining quota, Groq HTTP 400, browser UIA truncation/double-click, DryRun, and `open_url` grace-window issues (**NVIDIA NIM pulled forward from Step 10**):
+1. **Fix 1 — Bulletproof 3-Provider Free Quota Pool (`crates/planner`, `crates/windows-backend`, `src-tauri`, `src/`):**
+   - Added `Provider::NvidiaNim` (`nvidia_nim`, base URL `https://integrate.api.nvidia.com/v1`, Credential Manager target `0VR1D3/nvidia_nim`, `NVIDIA_API_KEY` env fallback in `m7_planner_bench.rs` and `smoke.rs`), reusing `OpenAiCompatBackend` with live `/models` filtering (excludes embed/rerank/guard/audio/diffusion; flags `vl`/`vlm`/`vision`/`multimodal`), wired into `SettingsWindow` (Save/Test/Refresh/dropdowns) and `MultiProviderPlanner`'s automatic failover pool via `with_extra_backups`.
+   - Classified NIM HTTP `404` / `403` on `/chat/completions` as `ModelUnavailable` (permanently disabled for the session via `CircuitBreaker::disable_permanently`) while keeping `/models` `403` as `InvalidKey`. Kept `8s` timeout + circuit breaker when backup targets exist.
+   - Raised `m7_planner_bench.rs` live probe cap from `5` to `15` (immediately disabling `ModelUnavailable` models and long-cooling daily quota hits) and raised `MAX_FALLBACK_MODELS_PER_PROVIDER` from `4` to `10` so `gemini-3.8-flash`, `gemini-3.6-flash`, `gemini-3.5-flash`, and `gemini-3.5-flash-lite` stay active in the pool.
+   - Added `is_daily_quota_error` (`requests per day` / `Retry-After > 10 min`) and `CircuitBreaker::trip_long` (`DAILY_QUOTA_COOLDOWN = 3,600s`).
+   - Excluded `allam-*` from Groq's live model list; mapped HTTP `400` `"tool calling" is not supported` / `does not support tools` on any provider to `ModelUnavailable` (permanent session disable); mapped HTTP `400` `Tool call validation failed` / `not in request.tools` to retryable `ConnectorError::MalformedToolCall` (failover without poisoning the model, plus single retry if no backup exists).
+   - Raised `SHORT_RETRY_MAX` from `5s` to `10s` so short all-target TPM cooldowns wait checking `cancel` every `100 ms` and retry instead of crashing.
+   - Compacted `SYSTEM_PROMPT` and all 14 `tool_specs()` descriptions so full system + tool schema overhead dropped from `1,276` tokens to `< 1,000` tokens (keeping turns well under ~1,400 tokens on Groq 8,000 TPM).
+2. **Fix 2 — Gmail Compose Loop & Random Clicks (`crates/windows-backend`, `crates/planner`):**
+   - Lowered `MAX_WALK_NODES` to `600`, stopped early-breaking at 120 elements during BFS, cached `UIA_AriaRolePropertyId`, `UIA_LocalizedControlTypePropertyId`, and `UIA_HasKeyboardFocusPropertyId` (verified against `windows-0.101.0`), and added cross-platform `select_prioritized_elements` (Tier 1: dialog/popup/menu/`role=dialog` & focused element/container; Tier 2: interactive inputs & buttons; Tier 3: chrome/text/rows with `MAX_REPETITIVE_ROWS = 20`).
+   - Added `visible_client_rect` (`GetClientRect` + `ClientToScreen` intersected with virtual desktop) and `clip_element_to_viewport` dropping `w <= 2 || h <= 2` or off-center elements. Added visible-window bounds checks in `input_drive::click_at`, `perform_drive_element_click`, and `perform_click_point` plus `point_belongs_to_window` hit-testing.
+   - Updated `perform_click`: after UIA `Invoke`/`Toggle`/`SelectionItem`/`ExpandCollapse` succeeds, waits up to `900 ms` (polling every `150 ms`) for UIA tree OR `GetFocusedElement` change before returning `Outcome::NoChange`; never fires both UIA Invoke and a second `SendInput` click.
+   - Added concise loop-awareness guidance to `SYSTEM_PROMPT`.
+3. **Fix 3 — Task 4 (`DryRun`) & Task 8 (`open_url`) Grace Window:**
+   - Excluded `ask_user` from `tool_specs_for_mode(Mode::DryRun)` and added the direct-action `DryRun` instruction in `prompt.rs`.
+   - Updated `m7_planner_bench.rs` Task 4 to dismiss any lingering popup/menu (`Popup`/`Pop-up`) via tagged `Escape` and focus Notepad cleanly.
+   - Added `POST_LAUNCH_MOUSE_GRACE_MS = 1_000` (`mark_launch_mouse_grace`) with `reanchor_on_grace_exit` on `open_app`, `open_url`, and `focus_window` while keeping physical `Esc ×2`, clicks, wheel, and key presses instant with zero grace delay.
+
+#### Verification Summary (Linux Host — Fedora 45)
+- `cargo fmt --all -- --check`: **PASS** (exit 0)
+- `cargo clippy --workspace --all-targets -- -D warnings`: **PASS** (`No issues found`)
+- `cargo test --workspace`: **PASS** (`82 passed (9 suites, 0.80s)`)
+  - New tests (7): `nvidia_nim_model_filtering_vision_flagging_and_404_403_model_unavailable`, `groq_allam_exclusion_tool_unsupported_disable_and_malformed_tool_failover`, `short_all_target_cooldown_waits_and_daily_quota_sidelines_long`, `dry_run_excludes_ask_user_and_prompt_overhead_stays_compact` (`planner`), `priority_tiered_selection_preserves_dialog_after_200_inbox_rows`, `viewport_clipping_drops_offscreen_and_tiny_elements` (`windows-backend/model.rs`), and `post_launch_grace_window_is_1000ms_and_reanchors_while_clicks_and_esc_stay_instant` (`windows-backend/safety_state.rs`).
+- `npx tsc --noEmit`: **PASS** (`No errors found`)
+- `npm run build`: **PASS** (`vite v8.4.6` built in `225ms`; `dist/assets/index-DMkT3ulm.js 369.07 kB`)

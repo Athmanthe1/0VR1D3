@@ -7,12 +7,13 @@
 
 use crate::input_math::is_win32_edit_class;
 use crate::model::{
-    control_type_to_role, filter_external_hwnd, finalize_snapshot, is_window_blocked,
-    should_keep_element, WindowInfo, MAX_ELEMENTS, MAX_WALK_NODES, UIA_TIMEOUT_MS,
+    control_type_to_role, filter_external_hwnd, finalize_snapshot, intersect_rects,
+    is_window_blocked, select_prioritized_elements, should_keep_element, ObservedCandidate,
+    WindowInfo, MAX_ELEMENTS, MAX_WALK_NODES, UIA_TIMEOUT_MS,
 };
 use exec_core::policy::Config as PolicyConfig;
 use exec_core::types::{Direction, Element, Rect, Snapshot};
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::sync::{mpsc, Once};
@@ -23,6 +24,7 @@ use windows::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, HANDLE, HWND, LPARAM, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED, SAFEARRAY,
@@ -46,10 +48,12 @@ use windows::Win32::UI::Accessibility::{
     IUIAutomationInvokePattern, IUIAutomationScrollPattern, IUIAutomationSelectionItemPattern,
     IUIAutomationTogglePattern, IUIAutomationValuePattern, ScrollAmount_LargeDecrement,
     ScrollAmount_LargeIncrement, ScrollAmount_NoAmount, TreeScope_Children, TreeScope_Element,
-    UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId, UIA_ExpandCollapsePatternId,
-    UIA_InvokePatternId, UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId,
-    UIA_IsPasswordPropertyId, UIA_NamePropertyId, UIA_RuntimeIdPropertyId, UIA_ScrollPatternId,
-    UIA_SelectionItemPatternId, UIA_TogglePatternId, UIA_ValuePatternId, UIA_ValueValuePropertyId,
+    UIA_AriaRolePropertyId, UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId,
+    UIA_ExpandCollapsePatternId, UIA_HasKeyboardFocusPropertyId, UIA_InvokePatternId,
+    UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId,
+    UIA_LocalizedControlTypePropertyId, UIA_NamePropertyId, UIA_RuntimeIdPropertyId,
+    UIA_ScrollPatternId, UIA_SelectionItemPatternId, UIA_TogglePatternId, UIA_ValuePatternId,
+    UIA_ValueValuePropertyId,
 };
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -57,8 +61,8 @@ use windows::Win32::UI::HiDpi::{
 use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, BringWindowToTop, EnumChildWindows, EnumWindows, GetAncestor,
-    GetClassNameW, GetForegroundWindow, GetLastActivePopup, GetSystemMetrics, GetWindow,
-    GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+    GetClassNameW, GetClientRect, GetForegroundWindow, GetLastActivePopup, GetSystemMetrics,
+    GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
     GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, SendMessageTimeoutW,
     SetForegroundWindow, SetWindowDisplayAffinity, SetWindowPos, ShowWindow, WindowFromPoint,
     GA_ROOT, GWL_EXSTYLE, GW_ENABLEDPOPUP, GW_OWNER, HWND_NOTOPMOST, HWND_TOPMOST,
@@ -98,6 +102,94 @@ pub fn get_window_rect(hwnd_raw: isize) -> Result<Rect, String> {
     let mut r = RECT::default();
     unsafe { GetWindowRect(hwnd, &mut r) }.map_err(|e| format!("GetWindowRect failed: {e}"))?;
     Ok(rect_from_win32(r))
+}
+
+/// Return the target window's visible outer rectangle intersected with the virtual desktop.
+/// Used to reject any `Drive` click coordinate outside the visible window bounds.
+pub fn visible_window_rect(hwnd_raw: isize) -> Option<Rect> {
+    let win_rect = get_window_rect(hwnd_raw).ok()?;
+    let vd = virtual_desktop();
+    let desktop_rect = Rect {
+        x: vd.left,
+        y: vd.top,
+        w: vd.width,
+        h: vd.height,
+    };
+    intersect_rects(&win_rect, &desktop_rect)
+}
+
+/// Return the target window's visible client rectangle in screen coordinates intersected
+/// with the virtual desktop bounds (falls back to `visible_window_rect` when empty).
+pub fn visible_client_rect(hwnd_raw: isize) -> Option<Rect> {
+    if hwnd_raw == 0 {
+        return None;
+    }
+    let hwnd = HWND(hwnd_raw as *mut c_void);
+    let mut cr = RECT::default();
+    let client_screen = if unsafe { GetClientRect(hwnd, &mut cr) }.is_ok() {
+        let mut tl = POINT {
+            x: cr.left,
+            y: cr.top,
+        };
+        let mut br = POINT {
+            x: cr.right,
+            y: cr.bottom,
+        };
+        let ok_tl = unsafe { ClientToScreen(hwnd, &mut tl) }.as_bool();
+        let ok_br = unsafe { ClientToScreen(hwnd, &mut br) }.as_bool();
+        if ok_tl && ok_br {
+            let r = Rect {
+                x: tl.x,
+                y: tl.y,
+                w: br.x.saturating_sub(tl.x),
+                h: br.y.saturating_sub(tl.y),
+            };
+            if r.w > 0 && r.h > 0 {
+                Some(r)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let base = client_screen.or_else(|| get_window_rect(hwnd_raw).ok())?;
+    let vd = virtual_desktop();
+    let desktop_rect = Rect {
+        x: vd.left,
+        y: vd.top,
+        w: vd.width,
+        h: vd.height,
+    };
+    intersect_rects(&base, &desktop_rect)
+}
+
+/// Fast Win32 window hit-test verifying `(x, y)` resolves to `target_hwnd` (or same PID).
+pub fn point_belongs_to_window(target_hwnd_raw: isize, x: i32, y: i32) -> bool {
+    if target_hwnd_raw == 0 {
+        return false;
+    }
+    let target_hwnd = HWND(target_hwnd_raw as *mut c_void);
+    let pt = POINT { x, y };
+    let win_at_pt = unsafe { WindowFromPoint(pt) };
+    if win_at_pt.is_invalid() {
+        return false;
+    }
+    let root_at_pt = unsafe { GetAncestor(win_at_pt, GA_ROOT) };
+    let actual_root = if !root_at_pt.is_invalid() {
+        root_at_pt
+    } else {
+        win_at_pt
+    };
+    if actual_root == target_hwnd {
+        return true;
+    }
+    let target_pid = window_pid(target_hwnd);
+    let actual_pid = window_pid(actual_root);
+    target_pid != 0 && actual_pid == target_pid
 }
 
 /// Query the physical virtual-desktop bounds (left/top may be negative on multi-monitor setups).
@@ -846,6 +938,9 @@ fn create_observe_cache_request(
             UIA_IsEnabledPropertyId,
             UIA_IsPasswordPropertyId,
             UIA_IsOffscreenPropertyId,
+            UIA_HasKeyboardFocusPropertyId,
+            UIA_AriaRolePropertyId,
+            UIA_LocalizedControlTypePropertyId,
             UIA_RuntimeIdPropertyId,
             UIA_ValueValuePropertyId,
         ] {
@@ -865,8 +960,9 @@ fn rect_from_win32(r: RECT) -> Rect {
     }
 }
 
-/// Perform a breadth-first UIA ControlView walk rooted at `hwnd_raw` using batch caching
-/// (`IUIAutomationCacheRequest` + `FindAllBuildCache`) to minimize cross-process COM RPCs.
+/// Perform a bounded breadth-first UIA ControlView walk rooted at `hwnd_raw` using batch caching
+/// (`IUIAutomationCacheRequest` + `FindAllBuildCache`), viewport clipping, and priority-tiered
+/// selection so open dialogs/Compose drawers and focused containers are never starved by inbox rows.
 /// Must be called ONLY on the dedicated COM MTA worker thread.
 fn observe_on_mta_thread(
     automation: &IUIAutomation,
@@ -893,6 +989,7 @@ fn observe_on_mta_thread(
     }
 
     let hwnd = HWND(hwnd_raw as *mut c_void);
+    let viewport = visible_client_rect(hwnd_raw);
     let cache_req = create_observe_cache_request(automation)?;
     let control_cond: IUIAutomationCondition = unsafe { automation.ControlViewCondition() }
         .map_err(|e| format!("UIA ControlViewCondition failed: {e}"))?;
@@ -900,16 +997,23 @@ fn observe_on_mta_thread(
         .map_err(|e| format!("UIA ElementFromHandle failed: {e}"))?;
     let root = unsafe { raw_root.BuildUpdatedCache(&cache_req) }.unwrap_or(raw_root);
 
-    let mut priority_queue: VecDeque<IUIAutomationElement> = VecDeque::new();
-    let mut queue: VecDeque<IUIAutomationElement> = VecDeque::new();
-    queue.push_back(root);
+    // Queue entries carry (node, in_dialog_subtree, parent_container_id).
+    let mut priority_queue: VecDeque<(IUIAutomationElement, bool, usize)> = VecDeque::new();
+    let mut queue: VecDeque<(IUIAutomationElement, bool, usize)> = VecDeque::new();
+    queue.push_back((root, false, 0));
+
+    let mut candidates: Vec<(ObservedCandidate, usize)> = Vec::new();
+    let mut focused_containers: HashSet<usize> = HashSet::new();
     let mut visited: usize = 0;
 
-    while let Some(node) = priority_queue.pop_front().or_else(|| queue.pop_front()) {
-        if snap.elements.len() >= MAX_ELEMENTS || visited >= MAX_WALK_NODES {
+    while let Some((node, parent_in_dialog, parent_id)) =
+        priority_queue.pop_front().or_else(|| queue.pop_front())
+    {
+        if visited >= MAX_WALK_NODES {
             break;
         }
         visited += 1;
+        let my_id = visited;
 
         let offscreen = unsafe { node.CachedIsOffscreen() }
             .or_else(|_| unsafe { node.CurrentIsOffscreen() })
@@ -924,59 +1028,96 @@ fn observe_on_mta_thread(
             .map(rect_from_win32)
             .unwrap_or_default();
 
-        let mut is_modal_or_menu = false;
-        if rect.w > 0 && rect.h > 0 && visited > 1 {
+        let mut is_dialog_or_menu = parent_in_dialog;
+        if visited > 1 {
             let ct_id = unsafe { node.CachedControlType() }
                 .or_else(|_| unsafe { node.CurrentControlType() })
                 .map(|c| c.0)
                 .unwrap_or(0);
-            is_modal_or_menu = matches!(ct_id, 50009 | 50032); // UIA Menu / Window (dialog/popup)
-            let role = control_type_to_role(ct_id);
-            let is_password_res = unsafe { node.CachedIsPassword() }
-                .or_else(|_| unsafe { node.CurrentIsPassword() })
-                .map(BOOL::as_bool);
-            // Fail closed: never read value if `is_password` is true OR could not be determined.
-            let password_unknown = is_password_res.is_err();
-            let is_password = is_password_res.unwrap_or(false);
-            let name = unsafe { node.CachedName() }
-                .or_else(|_| unsafe { node.CurrentName() })
-                .map(|b| String::from_utf16_lossy(&b))
+            let aria_role = unsafe { node.CachedAriaRole() }
+                .or_else(|_| unsafe { node.CurrentAriaRole() })
+                .map(|b| String::from_utf16_lossy(&b).trim().to_ascii_lowercase())
                 .unwrap_or_default();
-            // Never read the value of a password field, even from the local cache.
-            let value = if is_password || password_unknown {
-                None
-            } else if matches!(role, "edit" | "combobox" | "document" | "text" | "spinner") {
-                read_cached_value_pattern(&node)
-            } else {
-                None
-            };
+            let loc_type = unsafe { node.CachedLocalizedControlType() }
+                .or_else(|_| unsafe { node.CurrentLocalizedControlType() })
+                .map(|b| String::from_utf16_lossy(&b).trim().to_ascii_lowercase())
+                .unwrap_or_default();
 
-            if should_keep_element(role, &name, value.as_deref(), is_password) {
-                let enabled = unsafe { node.CachedIsEnabled() }
-                    .or_else(|_| unsafe { node.CurrentIsEnabled() })
-                    .map(BOOL::as_bool)
-                    .unwrap_or(true);
-                let next_id = (snap.elements.len() + 1) as u32;
-                let key = cached_runtime_id_key(&node, next_id);
-                snap.elements.push(Element {
-                    id: next_id,
-                    key,
-                    role: role.to_string(),
-                    name,
-                    value,
-                    enabled,
-                    is_password,
-                    rect,
-                });
+            let is_dialog_node = matches!(aria_role.as_str(), "dialog" | "alertdialog")
+                || loc_type.contains("dialog");
+            let is_menu_node =
+                matches!(ct_id, 50009 | 50032) || aria_role == "menu" || loc_type == "menu";
+            if is_dialog_node || is_menu_node {
+                is_dialog_or_menu = true;
+            }
+
+            let has_focus = unsafe { node.CachedHasKeyboardFocus() }
+                .or_else(|_| unsafe { node.CurrentHasKeyboardFocus() })
+                .map(BOOL::as_bool)
+                .unwrap_or(false);
+            if has_focus {
+                focused_containers.insert(my_id);
+                if parent_id > 1 {
+                    focused_containers.insert(parent_id);
+                }
+            }
+
+            if rect.w > 2 && rect.h > 2 {
+                let role = if is_dialog_node {
+                    "dialog"
+                } else {
+                    control_type_to_role(ct_id)
+                };
+                let is_password_res = unsafe { node.CachedIsPassword() }
+                    .or_else(|_| unsafe { node.CurrentIsPassword() })
+                    .map(BOOL::as_bool);
+                // Fail closed: never read value if `is_password` is true OR could not be determined.
+                let password_unknown = is_password_res.is_err();
+                let is_password = is_password_res.unwrap_or(false);
+                let name = unsafe { node.CachedName() }
+                    .or_else(|_| unsafe { node.CurrentName() })
+                    .map(|b| String::from_utf16_lossy(&b))
+                    .unwrap_or_default();
+                // Never read the value of a password field, even from the local cache.
+                let value = if is_password || password_unknown {
+                    None
+                } else if matches!(role, "edit" | "combobox" | "document" | "text" | "spinner") {
+                    read_cached_value_pattern(&node)
+                } else {
+                    None
+                };
+
+                if should_keep_element(role, &name, value.as_deref(), is_password) {
+                    let enabled = unsafe { node.CachedIsEnabled() }
+                        .or_else(|_| unsafe { node.CurrentIsEnabled() })
+                        .map(BOOL::as_bool)
+                        .unwrap_or(true);
+                    let fallback_id = (candidates.len() + 1) as u32;
+                    let key = cached_runtime_id_key(&node, fallback_id);
+                    candidates.push((
+                        ObservedCandidate {
+                            element: Element {
+                                id: fallback_id,
+                                key,
+                                role: role.to_string(),
+                                name,
+                                value,
+                                enabled,
+                                is_password,
+                                rect,
+                            },
+                            in_dialog: is_dialog_or_menu,
+                            has_focus,
+                            in_focused_container: false,
+                        },
+                        parent_id,
+                    ));
+                }
             }
         }
 
-        if snap.elements.len() >= MAX_ELEMENTS {
-            break;
-        }
-
         let mut pending = priority_queue.len() + queue.len();
-        let target_queue = if is_modal_or_menu {
+        let target_queue = if is_dialog_or_menu {
             &mut priority_queue
         } else {
             &mut queue
@@ -990,14 +1131,44 @@ fn observe_on_mta_thread(
                     break;
                 }
                 if let Ok(child) = unsafe { children.GetElement(i) } {
-                    target_queue.push_back(child);
+                    target_queue.push_back((child, is_dialog_or_menu, my_id));
                     pending += 1;
                 }
             }
         }
     }
 
-    Ok(finalize_snapshot(snap))
+    let prioritized_input: Vec<ObservedCandidate> = candidates
+        .into_iter()
+        .map(|(mut cand, parent_id)| {
+            if focused_containers.contains(&parent_id) {
+                cand.in_focused_container = true;
+            }
+            cand
+        })
+        .collect();
+
+    snap.app = snap.app.to_ascii_lowercase();
+    snap.elements = select_prioritized_elements(prioritized_input, viewport.as_ref(), MAX_ELEMENTS);
+    Ok(snap)
+}
+
+fn focused_element_key_on_mta_thread(
+    automation: &IUIAutomation,
+    hwnd_raw: isize,
+    policy_cfg: &PolicyConfig,
+) -> Result<Option<String>, String> {
+    let _hwnd = verify_target_allowed(hwnd_raw, policy_cfg)?;
+    let Ok(focused) = (unsafe { automation.GetFocusedElement() }) else {
+        return Ok(None);
+    };
+    let is_pw = unsafe { focused.CurrentIsPassword() }
+        .map(BOOL::as_bool)
+        .unwrap_or(false);
+    if is_pw {
+        return Ok(Some("password".into()));
+    }
+    Ok(Some(cached_runtime_id_key(&focused, 0)))
 }
 
 /// Error classification distinguishing timed-out (unknown outcome) calls from clean failures.
@@ -1332,6 +1503,12 @@ enum WorkerRequest {
         blocked_title_words: Vec<String>,
         reply: mpsc::Sender<Result<bool, String>>,
     },
+    FocusedKey {
+        hwnd: isize,
+        blocked_apps: Vec<String>,
+        blocked_title_words: Vec<String>,
+        reply: mpsc::Sender<Result<Option<String>, String>>,
+    },
 }
 
 fn spawn_worker() -> mpsc::Sender<WorkerRequest> {
@@ -1452,6 +1629,22 @@ fn spawn_worker() -> mpsc::Sender<WorkerRequest> {
                         };
                         let res = match &automation {
                             Ok(uia) => hit_test_on_mta_thread(uia, hwnd, &key, x, y, &policy_cfg),
+                            Err(err) => Err(err.clone()),
+                        };
+                        let _ = reply.send(res);
+                    }
+                    WorkerRequest::FocusedKey {
+                        hwnd,
+                        blocked_apps,
+                        blocked_title_words,
+                        reply,
+                    } => {
+                        let policy_cfg = PolicyConfig {
+                            blocked_apps,
+                            blocked_title_words,
+                        };
+                        let res = match &automation {
+                            Ok(uia) => focused_element_key_on_mta_thread(uia, hwnd, &policy_cfg),
                             Err(err) => Err(err.clone()),
                         };
                         let _ = reply.send(res);
@@ -1634,6 +1827,21 @@ impl UiaWorker {
             key: key_s.clone(),
             x,
             y,
+            blocked_apps: apps.clone(),
+            blocked_title_words: words.clone(),
+            reply,
+        })
+    }
+
+    pub fn focused_element_key(
+        &mut self,
+        hwnd: isize,
+        policy_cfg: &PolicyConfig,
+    ) -> Result<Option<String>, UiaError> {
+        let apps = policy_cfg.blocked_apps.clone();
+        let words = policy_cfg.blocked_title_words.clone();
+        self.send_and_wait("focused_element_key", |reply| WorkerRequest::FocusedKey {
+            hwnd,
             blocked_apps: apps.clone(),
             blocked_title_words: words.clone(),
             reply,

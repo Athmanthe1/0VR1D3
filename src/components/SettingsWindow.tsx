@@ -60,7 +60,8 @@ export function SettingsWindow() {
   const visionModels = liveModels.filter((m) => m.supports_vision);
   const selectedPlanner = config?.planner_models[provider] ?? "";
   const selectedVision = config?.vision_models[provider] ?? "";
-  const providerLabel = provider === "gemini" ? "Gemini" : "Groq";
+  const providerLabel =
+    PROVIDER_OPTIONS.find((opt) => opt.value === provider)?.label ?? provider;
 
   async function selectProvider(next: Provider) {
     setProvider(next);
@@ -411,9 +412,9 @@ export function SettingsWindow() {
 
         <p className="border-t border-[var(--border-hairline)] pt-3 text-[12px] text-[var(--text-secondary)]">
           Screen content outside blocked apps is sent to your chosen provider.
-          If both Gemini and Groq have a saved key and model, the other provider acts as automatic backup.
+          Any other saved provider with a selected model joins the automatic failover pool (Gemini, Groq, and NVIDIA NIM).
           <span className="ml-1 text-[var(--text-muted)]">
-            NVIDIA NIM and OpenRouter arrive in Step 10.
+            OpenRouter arrives in Step 10.
           </span>
         </p>
       </section>

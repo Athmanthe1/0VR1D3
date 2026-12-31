@@ -15,8 +15,13 @@ pub const MAX_ELEMENTS: usize = 120;
 pub const MAX_NAME_CHARS: usize = 80;
 /// Maximum Unicode character count for an element's `value`.
 pub const MAX_VALUE_CHARS: usize = 200;
-/// Maximum number of tree nodes visited in one UIA walk (prevents runaway walks on huge DOMs).
-pub const MAX_WALK_NODES: usize = 2_000;
+/// Maximum number of tree nodes visited in one UIA walk (bounded so `observe()` stays < 150 ms).
+pub const MAX_WALK_NODES: usize = 600;
+/// Maximum number of repetitive `listitem`/`dataitem`/`row` siblings kept in Tier 3 so inbox
+/// rows can never starve dialogs, inputs, or buttons.
+pub const MAX_REPETITIVE_ROWS: usize = 20;
+/// Minimum visible width/height (exclusive threshold: `<= 2` is dropped).
+pub const MIN_ELEMENT_DIM_PX: i32 = 2;
 /// Per-call timeout enforced on the dedicated UIA COM MTA worker thread.
 pub const UIA_TIMEOUT_MS: u64 = 3_000;
 /// Maximum wait for `Guide` mode `point_at` while polling for screen change.
@@ -124,6 +129,186 @@ pub fn sanitize_element(mut el: Element) -> Element {
             .map(|v| truncate_chars(&clean_ui_text(&v), MAX_VALUE_CHARS));
     }
     el
+}
+
+/// Candidate UI element collected during bounded UIA traversal prior to viewport
+/// clipping and priority-tiered capping to [`MAX_ELEMENTS`].
+#[derive(Debug, Clone)]
+pub struct ObservedCandidate {
+    pub element: Element,
+    pub in_dialog: bool,
+    pub has_focus: bool,
+    pub in_focused_container: bool,
+}
+
+impl ObservedCandidate {
+    pub fn plain(element: Element) -> Self {
+        Self {
+            element,
+            in_dialog: false,
+            has_focus: false,
+            in_focused_container: false,
+        }
+    }
+}
+
+/// Intersect two physical-pixel rectangles, returning `None` if disjoint or empty.
+pub fn intersect_rects(a: &Rect, b: &Rect) -> Option<Rect> {
+    if a.w <= 0 || a.h <= 0 || b.w <= 0 || b.h <= 0 {
+        return None;
+    }
+    let left = a.x.max(b.x);
+    let top = a.y.max(b.y);
+    let right = a.x.saturating_add(a.w).min(b.x.saturating_add(b.w));
+    let bottom = a.y.saturating_add(a.h).min(b.y.saturating_add(b.h));
+    let w = right.saturating_sub(left);
+    let h = bottom.saturating_sub(top);
+    if w > 0 && h > 0 {
+        Some(Rect {
+            x: left,
+            y: top,
+            w,
+            h,
+        })
+    } else {
+        None
+    }
+}
+
+/// Returns `true` when the center point of `rect` lies strictly inside `bounds`.
+pub fn rect_center_in(rect: &Rect, bounds: &Rect) -> bool {
+    if rect.w <= 0 || rect.h <= 0 || bounds.w <= 0 || bounds.h <= 0 {
+        return false;
+    }
+    let cx = rect.x.saturating_add(rect.w / 2);
+    let cy = rect.y.saturating_add(rect.h / 2);
+    cx >= bounds.x
+        && cx < bounds.x.saturating_add(bounds.w)
+        && cy >= bounds.y
+        && cy < bounds.y.saturating_add(bounds.h)
+}
+
+/// Clip an element rectangle against the target window's visible viewport (and monitor bounds).
+/// Drops elements whose size is `<= 2 px` on either axis or whose center lies outside `viewport`.
+pub fn clip_element_to_viewport(rect: &Rect, viewport: &Rect) -> Option<Rect> {
+    if rect.w <= MIN_ELEMENT_DIM_PX || rect.h <= MIN_ELEMENT_DIM_PX {
+        return None;
+    }
+    if !rect_center_in(rect, viewport) {
+        return None;
+    }
+    let clipped = intersect_rects(rect, viewport)?;
+    if clipped.w <= MIN_ELEMENT_DIM_PX || clipped.h <= MIN_ELEMENT_DIM_PX {
+        return None;
+    }
+    Some(clipped)
+}
+
+/// Priority tier for selecting up to [`MAX_ELEMENTS`] controls from a large DOM tree:
+/// - **Tier 1:** Open popup/dialog/flyout/menu descendants OR focused element & its container.
+/// - **Tier 2:** Interactive inputs & buttons inside the active content area.
+/// - **Tier 3:** Browser chrome, static text, and repetitive list/data/row items (capped).
+pub fn element_priority_tier(cand: &ObservedCandidate) -> u8 {
+    let role = cand.element.role.as_str();
+    if cand.in_dialog
+        || cand.has_focus
+        || cand.in_focused_container
+        || matches!(role, "dialog" | "window" | "menu")
+    {
+        return 1;
+    }
+    if matches!(
+        role,
+        "edit"
+            | "document"
+            | "combobox"
+            | "button"
+            | "menuitem"
+            | "checkbox"
+            | "radiobutton"
+            | "tab"
+            | "tabitem"
+            | "hyperlink"
+            | "splitbutton"
+            | "slider"
+            | "spinner"
+    ) {
+        return 2;
+    }
+    3
+}
+
+/// Returns `true` for repetitive sibling row roles capped in Tier 3.
+pub fn is_repetitive_row_role(role: &str) -> bool {
+    matches!(role, "listitem" | "dataitem" | "row")
+}
+
+/// Select up to `max_elements` visible controls using viewport clipping, 3-tier priority
+/// ordering, Tier 3 repetitive row capping ([`MAX_REPETITIVE_ROWS`]), consecutive static-text
+/// deduplication, password redaction, and sequential 1-based ID assignment.
+pub fn select_prioritized_elements(
+    candidates: Vec<ObservedCandidate>,
+    viewport: Option<&Rect>,
+    max_elements: usize,
+) -> Vec<Element> {
+    let mut tier1 = Vec::new();
+    let mut tier2 = Vec::new();
+    let mut tier3 = Vec::new();
+    let mut tier3_rows: usize = 0;
+
+    for mut cand in candidates {
+        cand.element = sanitize_element(cand.element);
+        if !should_keep_element(
+            &cand.element.role,
+            &cand.element.name,
+            cand.element.value.as_deref(),
+            cand.element.is_password,
+        ) {
+            continue;
+        }
+        if let Some(vp) = viewport {
+            let Some(clipped) = clip_element_to_viewport(&cand.element.rect, vp) else {
+                continue;
+            };
+            cand.element.rect = clipped;
+        }
+        match element_priority_tier(&cand) {
+            1 => tier1.push(cand.element),
+            2 => tier2.push(cand.element),
+            _ => {
+                if is_repetitive_row_role(&cand.element.role) {
+                    if tier3_rows >= MAX_REPETITIVE_ROWS {
+                        continue;
+                    }
+                    tier3_rows += 1;
+                }
+                tier3.push(cand.element);
+            }
+        }
+    }
+
+    let mut out: Vec<Element> = Vec::with_capacity(max_elements);
+    for tier in [tier1, tier2, tier3] {
+        for mut item in tier {
+            if out.len() >= max_elements {
+                return out;
+            }
+            if item.role == "text" && !item.is_password {
+                if let Some(prev) = out.last() {
+                    if prev.role == "text"
+                        && !prev.is_password
+                        && prev.name == item.name
+                        && prev.value == item.value
+                    {
+                        continue;
+                    }
+                }
+            }
+            item.id = (out.len() + 1) as u32;
+            out.push(item);
+        }
+    }
+    out
 }
 
 /// Enforce element count cap, consecutive static-text deduplication, password redaction,
@@ -251,7 +436,7 @@ pub fn should_keep_element(role: &str, name: &str, value: Option<&str>, is_passw
         // Always keep editable/interactive controls even if unnamed (policy asks before clicking unnamed controls).
         "button" | "edit" | "checkbox" | "radiobutton" | "combobox" | "hyperlink" | "menuitem"
         | "listitem" | "treeitem" | "tabitem" | "slider" | "spinner" | "splitbutton"
-        | "document" | "dataitem" | "headeritem" | "calendar" => true,
+        | "document" | "dataitem" | "headeritem" | "calendar" | "row" => true,
         // Keep short visible text labels when they have content.
         "text" => has_name || has_value,
         // Skip structural containers completely to keep UIA snapshots crisp.
@@ -889,5 +1074,167 @@ mod tests {
             None,
             "https://example.com"
         ));
+    }
+
+    #[test]
+    fn priority_tiered_selection_preserves_dialog_after_200_inbox_rows() {
+        let viewport = Rect {
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 1080,
+        };
+        let mut candidates: Vec<ObservedCandidate> = (0..200)
+            .map(|i| {
+                ObservedCandidate::plain(Element {
+                    id: i,
+                    key: format!("row-{i}"),
+                    role: "listitem".into(),
+                    name: format!("Inbox message {i}"),
+                    enabled: true,
+                    rect: Rect {
+                        x: 200,
+                        y: 100 + (i as i32 % 10) * 40,
+                        w: 900,
+                        h: 36,
+                    },
+                    ..Default::default()
+                })
+            })
+            .collect();
+
+        // Add interactive buttons and a bottom-right Gmail Compose dialog AFTER all 200 inbox rows.
+        candidates.push(ObservedCandidate::plain(Element {
+            id: 201,
+            key: "btn-compose".into(),
+            role: "button".into(),
+            name: "Compose".into(),
+            enabled: true,
+            rect: Rect {
+                x: 20,
+                y: 120,
+                w: 120,
+                h: 44,
+            },
+            ..Default::default()
+        }));
+        for (idx, (role, name)) in [
+            ("edit", "To recipients"),
+            ("edit", "Subject"),
+            ("edit", "Message Body"),
+            ("button", "Send"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            candidates.push(ObservedCandidate {
+                element: Element {
+                    id: 300 + idx as u32,
+                    key: format!("compose-{idx}"),
+                    role: role.into(),
+                    name: name.into(),
+                    enabled: true,
+                    rect: Rect {
+                        x: 1200,
+                        y: 500 + idx as i32 * 50,
+                        w: 400,
+                        h: 36,
+                    },
+                    ..Default::default()
+                },
+                in_dialog: true,
+                has_focus: idx == 0,
+                in_focused_container: false,
+            });
+        }
+
+        let selected = select_prioritized_elements(candidates, Some(&viewport), MAX_ELEMENTS);
+        assert!(selected.len() <= MAX_ELEMENTS);
+
+        // Tier 1 Compose dialog controls MUST appear first!
+        let top4: Vec<&str> = selected.iter().take(4).map(|e| e.name.as_str()).collect();
+        assert_eq!(
+            top4,
+            vec!["To recipients", "Subject", "Message Body", "Send"]
+        );
+        // Tier 2 Compose button MUST follow before inbox rows.
+        assert_eq!(selected[4].name, "Compose");
+        // Tier 3 repetitive rows MUST be capped at MAX_REPETITIVE_ROWS (20).
+        let row_count = selected
+            .iter()
+            .filter(|e| is_repetitive_row_role(&e.role))
+            .count();
+        assert_eq!(row_count, MAX_REPETITIVE_ROWS);
+        assert_eq!(selected.len(), 4 + 1 + MAX_REPETITIVE_ROWS);
+        assert_eq!(selected[0].id, 1);
+    }
+
+    #[test]
+    fn viewport_clipping_drops_offscreen_and_tiny_elements() {
+        let vp = Rect {
+            x: 100,
+            y: 100,
+            w: 1000,
+            h: 700,
+        };
+        // Tiny elements (w <= 2 or h <= 2) dropped.
+        assert!(clip_element_to_viewport(
+            &Rect {
+                x: 200,
+                y: 200,
+                w: 2,
+                h: 40
+            },
+            &vp
+        )
+        .is_none());
+        assert!(clip_element_to_viewport(
+            &Rect {
+                x: 200,
+                y: 200,
+                w: 40,
+                h: 1
+            },
+            &vp
+        )
+        .is_none());
+
+        // Element whose center lies outside viewport dropped.
+        assert!(clip_element_to_viewport(
+            &Rect {
+                x: 1050,
+                y: 200,
+                w: 200,
+                h: 40
+            },
+            &vp
+        )
+        .is_none());
+        assert!(clip_element_to_viewport(
+            &Rect {
+                x: 200,
+                y: 900,
+                w: 120,
+                h: 36
+            },
+            &vp
+        )
+        .is_none());
+
+        // Partially overhanging element whose center IS inside viewport is clipped cleanly.
+        let clipped = clip_element_to_viewport(
+            &Rect {
+                x: 980,
+                y: 200,
+                w: 200,
+                h: 40,
+            },
+            &vp,
+        )
+        .unwrap();
+        assert_eq!(clipped.x, 980);
+        assert_eq!(clipped.y, 200);
+        assert_eq!(clipped.w, 120);
+        assert_eq!(clipped.h, 40);
     }
 }
