@@ -1,6 +1,7 @@
 import { type FormEvent, useEffect, useRef, useState } from "react";
 import {
   type AppConfigSnapshot,
+  type AskPayload,
   MODE_OPTIONS,
   type Mode,
   type TaskUpdate,
@@ -13,20 +14,39 @@ type DrawerState =
   | { kind: "task"; update: TaskUpdate }
   | { kind: "error"; text: string; needsSettings?: boolean };
 
+function isActiveStatus(status: TaskUpdate["status"]): boolean {
+  return (
+    status === "thinking" ||
+    status === "waiting_approval" ||
+    status === "paused"
+  );
+}
+
 export function CommandBarWindow() {
   const [config, setConfig] = useState<AppConfigSnapshot | null>(null);
   const [prompt, setPrompt] = useState("");
   const [drawer, setDrawer] = useState<DrawerState>({ kind: "idle" });
+  const [ask, setAsk] = useState<AskPayload | null>(null);
+  const [askReply, setAskReply] = useState("");
+  const [askRemaining, setAskRemaining] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
+  const askInputRef = useRef<HTMLInputElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
 
-  const isRunning = drawer.kind === "task" && drawer.update.status === "running";
+  const isRunning = drawer.kind === "task" && isActiveStatus(drawer.update.status);
 
   useEffect(() => {
     inputRef.current?.focus();
     let mounted = true;
     void ipc.getAppState().then((snap) => {
       if (mounted) setConfig(snap);
+    });
+    void ipc.getPendingAsk().then((pending) => {
+      if (mounted && pending) {
+        setAsk(pending);
+        setAskReply("");
+        setAskRemaining(pending.timeout_secs);
+      }
     });
     const unlistenState = ipc.onStateChange((snap) => {
       if (mounted) setConfig(snap);
@@ -36,18 +56,37 @@ export function CommandBarWindow() {
         setDrawer({ kind: "task", update });
       }
     });
+    const unlistenAsk = ipc.onAskRequest((payload) => {
+      if (!mounted) return;
+      setAsk(payload);
+      setAskReply("");
+      setAskRemaining(payload?.timeout_secs ?? 0);
+    });
     return () => {
       mounted = false;
       void unlistenState.then((u) => u());
       void unlistenTask.then((u) => u());
+      void unlistenAsk.then((u) => u());
     };
   }, []);
+
+  useEffect(() => {
+    if (!ask) return;
+    askInputRef.current?.focus();
+    const timer = window.setInterval(() => {
+      setAskRemaining((prev) => (prev > 0 ? prev - 1 : 0));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [ask]);
 
   useEffect(() => {
     function handleKeyDown(e: KeyboardEvent) {
       if (e.key === "Escape") {
         e.preventDefault();
-        if (isRunning) {
+        if (ask) {
+          void ipc.submitAskReply(ask.token, null);
+          setAsk(null);
+        } else if (isRunning) {
           void ipc.stopTask();
         } else {
           void ipc.closeCommandBar();
@@ -56,14 +95,14 @@ export function CommandBarWindow() {
     }
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [isRunning]);
+  }, [ask, isRunning]);
 
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
     const height = Math.ceil(el.getBoundingClientRect().height) + 8;
     void ipc.resizeCommandBar(height);
-  }, [drawer]);
+  }, [drawer, ask]);
 
   const activeMode: Mode = config?.mode ?? "DryRun";
   const activeProvider = config?.active_provider ?? "gemini";
@@ -104,7 +143,7 @@ export function CommandBarWindow() {
     setDrawer({
       kind: "task",
       update: {
-        status: "running",
+        status: "thinking",
         mode: activeMode,
         previous_step: null,
         active_step: "Reading active window...",
@@ -123,6 +162,29 @@ export function CommandBarWindow() {
         needsSettings: true,
       });
     }
+  }
+
+  async function handleAskSubmit(e: FormEvent) {
+    e.preventDefault();
+    if (!ask) return;
+    const reply = askReply.trim();
+    if (!reply) return;
+    const token = ask.token;
+    setAsk(null);
+    setAskReply("");
+    try {
+      await ipc.submitAskReply(token, reply);
+    } catch (err) {
+      setDrawer({ kind: "error", text: formatError(err) });
+    }
+  }
+
+  function handleAskCancel() {
+    if (!ask) return;
+    const token = ask.token;
+    setAsk(null);
+    setAskReply("");
+    void ipc.submitAskReply(token, null);
   }
 
   return (
@@ -218,8 +280,50 @@ export function CommandBarWindow() {
           </span>
         </form>
 
+        {/* Inline ask_user prompt card */}
+        {ask && (
+          <form
+            onSubmit={(e) => void handleAskSubmit(e)}
+            className="space-y-2.5 border-t border-[rgba(255,122,69,0.35)] bg-[var(--bg-surface)] px-3.5 py-3"
+          >
+            <div className="flex items-start justify-between gap-3">
+              <p className="text-[13px] leading-snug text-[var(--text-primary)]">
+                {ask.question}
+              </p>
+              <span className="font-mono-code shrink-0 rounded border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-1.5 py-0.5 text-[10px] text-[var(--text-secondary)]">
+                {askRemaining}s
+              </span>
+            </div>
+            <div className="flex items-center gap-2">
+              <input
+                ref={askInputRef}
+                type="text"
+                value={askReply}
+                onChange={(e) => setAskReply(e.target.value)}
+                placeholder="Type your reply..."
+                autoComplete="off"
+                className="min-w-0 flex-1 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent-primary)] focus:outline-none"
+              />
+              <button
+                type="button"
+                onClick={handleAskCancel}
+                className="shrink-0 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2.5 py-1.5 text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={!askReply.trim()}
+                className="shrink-0 rounded-lg bg-[var(--accent-primary)] px-3 py-1.5 text-[12px] font-semibold text-zinc-950 disabled:opacity-40"
+              >
+                Reply
+              </button>
+            </div>
+          </form>
+        )}
+
         {/* Compact 3-line execution sub-drawer (docs/specs/interface.md §4) */}
-        {drawer.kind === "task" && (
+        {drawer.kind === "task" && !ask && (
           <div className="border-t border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3.5 py-2.5 text-[12px]">
             {/* Line 1: previous step / outline */}
             <div className="flex h-5 items-center gap-2 text-[var(--text-secondary)]">
@@ -253,9 +357,9 @@ export function CommandBarWindow() {
                   {drawer.update.active_step}
                 </span>
               </div>
-              {drawer.update.status === "running" ? (
+              {isActiveStatus(drawer.update.status) ? (
                 <div className="flex shrink-0 items-center gap-1.5">
-                  {drawer.update.paused && (
+                  {(drawer.update.paused || drawer.update.status === "paused") && (
                     <button
                       type="button"
                       onClick={() => void ipc.resumeTask()}

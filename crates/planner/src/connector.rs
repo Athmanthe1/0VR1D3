@@ -166,14 +166,16 @@ impl Connector {
         turn: &Turn<'_>,
         timeout: Duration,
     ) -> Result<Action, ConnectorError> {
-        let max_chars = max_user_message_chars(turn.image.is_some());
+        let has_image = turn.image.is_some();
+        let model = target.model_for_turn(has_image);
+        let max_chars = max_user_message_chars(has_image);
         let user_text = format_user_message(turn, max_chars);
         let backend = self.backend(target.provider);
 
         let first = backend
             .request_tool_call(
                 &self.client,
-                &target.model,
+                model,
                 &target.api_key,
                 ToolRequest {
                     system: SYSTEM_PROMPT,
@@ -194,7 +196,7 @@ impl Connector {
         let retry = backend
             .request_tool_call(
                 &self.client,
-                &target.model,
+                model,
                 &target.api_key,
                 ToolRequest {
                     system: SYSTEM_PROMPT,
@@ -313,7 +315,11 @@ impl Planner for MultiProviderPlanner {
             .block_on(self.connector.plan_outline(&self.primary, goal, screen));
         match res {
             Ok(lines) => lines,
-            Err(ConnectorError::RateLimited { .. } | ConnectorError::Network(_)) => {
+            Err(
+                ConnectorError::RateLimited { .. }
+                | ConnectorError::ModelUnavailable { .. }
+                | ConnectorError::Network(_),
+            ) => {
                 if let Some(ref backup) = self.backup {
                     self.runtime
                         .block_on(self.connector.plan_outline(backup, goal, screen))
@@ -328,6 +334,8 @@ impl Planner for MultiProviderPlanner {
 
     fn next_action(&mut self, turn: &Turn<'_>) -> Result<Action, String> {
         let mut log_parts = Vec::with_capacity(2);
+        let has_image = turn.image.is_some();
+        let primary_model = self.primary.model_for_turn(has_image);
         let p_start = Instant::now();
         let primary_res = self
             .runtime
@@ -343,7 +351,7 @@ impl Planner for MultiProviderPlanner {
                 log_parts.push(format!(
                     "{}/{} ok {}ms",
                     self.primary.provider.as_str(),
-                    self.primary.model,
+                    primary_model,
                     p_ms
                 ));
                 let summary = log_parts.join(" -> ");
@@ -351,15 +359,20 @@ impl Planner for MultiProviderPlanner {
                 self.last_attempts = Some(summary);
                 Ok(action)
             }
-            Err(err @ (ConnectorError::RateLimited { .. } | ConnectorError::Network(_))) => {
+            Err(
+                ref err @ (ConnectorError::RateLimited { .. }
+                | ConnectorError::ModelUnavailable { .. }
+                | ConnectorError::Network(_)),
+            ) => {
                 log_parts.push(format!(
                     "{}/{} {} {}ms",
                     self.primary.provider.as_str(),
-                    self.primary.model,
-                    classify_attempt_error(&err),
+                    primary_model,
+                    classify_attempt_error(err),
                     p_ms
                 ));
                 if let Some(ref backup) = self.backup {
+                    let backup_model = backup.model_for_turn(has_image);
                     let b_start = Instant::now();
                     let backup_res =
                         self.runtime
@@ -374,7 +387,7 @@ impl Planner for MultiProviderPlanner {
                             log_parts.push(format!(
                                 "{}/{} ok {}ms",
                                 backup.provider.as_str(),
-                                backup.model,
+                                backup_model,
                                 b_ms
                             ));
                             let summary = log_parts.join(" -> ");
@@ -386,7 +399,7 @@ impl Planner for MultiProviderPlanner {
                             log_parts.push(format!(
                                 "{}/{} {} {}ms",
                                 backup.provider.as_str(),
-                                backup.model,
+                                backup_model,
                                 classify_attempt_error(&b_err),
                                 b_ms
                             ));
@@ -407,7 +420,7 @@ impl Planner for MultiProviderPlanner {
                 log_parts.push(format!(
                     "{}/{} {} {}ms",
                     self.primary.provider.as_str(),
-                    self.primary.model,
+                    primary_model,
                     classify_attempt_error(&err),
                     p_ms
                 ));

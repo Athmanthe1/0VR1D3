@@ -1523,3 +1523,256 @@ fn multi_provider_planner_fast_fail_timeout_and_attempt_summary() {
 
     let _ = slow_handle.join();
 }
+
+#[test]
+fn vision_model_routing_switches_only_when_image_is_present() {
+    let srv_gemini = MockServer::start(vec![
+        MockResponse::json(
+            200,
+            "OK",
+            json!({
+                "candidates": [{
+                    "content": {
+                        "parts": [{ "functionCall": { "name": "screenshot", "args": {} } }]
+                    }
+                }]
+            }),
+        ),
+        MockResponse::json(
+            200,
+            "OK",
+            json!({
+                "candidates": [{
+                    "content": {
+                        "parts": [{ "functionCall": { "name": "click_point", "args": { "x": 120, "y": 240 } } }]
+                    }
+                }]
+            }),
+        ),
+    ]);
+    let conn = connector_for(&[(Provider::Gemini, srv_gemini.base_url.clone())]);
+    let target = ProviderTarget::new(Provider::Gemini, "planner-text-model", ApiKey::new("k1"))
+        .with_vision_model(Some("vision-multimodal-model".into()));
+    assert_eq!(target.model_for_turn(false), "planner-text-model");
+    assert_eq!(target.model_for_turn(true), "vision-multimodal-model");
+
+    let mut planner = MultiProviderPlanner::new(conn, target, None).expect("planner");
+    let screen = sample_screen();
+
+    // Turn 1: no image -> planner-text-model
+    let turn_text = Turn {
+        goal: "inspect canvas",
+        mode: Mode::Drive,
+        outline: &[],
+        log: &[],
+        screen: &screen,
+        image: None,
+    };
+    assert_eq!(planner.next_action(&turn_text).unwrap(), Action::Screenshot);
+    assert!(planner
+        .last_attempt_summary()
+        .unwrap()
+        .contains("gemini/planner-text-model ok"));
+
+    // Turn 2: image attached -> vision-multimodal-model
+    let fake_png = [137u8, 80, 78, 71];
+    let turn_img = Turn {
+        goal: "click center",
+        mode: Mode::Drive,
+        outline: &[],
+        log: &["OK: screenshot attached".into()],
+        screen: &screen,
+        image: Some(&fake_png),
+    };
+    assert_eq!(
+        planner.next_action(&turn_img).unwrap(),
+        Action::ClickPoint { x: 120, y: 240 }
+    );
+    assert!(planner
+        .last_attempt_summary()
+        .unwrap()
+        .contains("gemini/vision-multimodal-model ok"));
+
+    let reqs = srv_gemini.take_requests();
+    assert_eq!(reqs.len(), 2);
+    assert!(reqs[0].path.contains("/models/planner-text-model:"));
+    assert!(reqs[1].path.contains("/models/vision-multimodal-model:"));
+}
+
+#[test]
+fn multi_step_failover_on_model_unavailable_does_not_duplicate_actions() {
+    use exec_core::engine::{run, Backend, Human, TaskResult};
+    use exec_core::policy::Config as PolicyConfig;
+    use exec_core::types::Outcome;
+    use std::sync::atomic::AtomicBool;
+
+    let srv_gemini = MockServer::start(vec![
+        // Step 1 succeeds on Gemini
+        MockResponse::json(
+            200,
+            "OK",
+            json!({
+                "candidates": [{
+                    "content": {
+                        "parts": [{ "functionCall": { "name": "click", "args": { "element": 1 } } }]
+                    }
+                }]
+            }),
+        ),
+        // Step 2 returns 404 ModelUnavailable -> must fail over to Groq cleanly
+        MockResponse::json(
+            404,
+            "Not Found",
+            json!({ "error": { "message": "model not found" } }),
+        ),
+    ]);
+    let srv_groq = MockServer::start(vec![MockResponse::json(
+        200,
+        "OK",
+        json!({
+            "choices": [{
+                "message": {
+                    "tool_calls": [{ "function": { "name": "finish", "arguments": "{\"success\":true,\"summary\":\"done via backup\"}" } }]
+                }
+            }]
+        }),
+    )]);
+
+    let conn = connector_for(&[
+        (Provider::Gemini, srv_gemini.base_url.clone()),
+        (Provider::Groq, srv_groq.base_url.clone()),
+    ]);
+    let mut planner = MultiProviderPlanner::new(
+        conn,
+        ProviderTarget::new(Provider::Gemini, "gemini-primary", ApiKey::new("k1")),
+        Some(ProviderTarget::new(
+            Provider::Groq,
+            "groq-backup",
+            ApiKey::new("k2"),
+        )),
+    )
+    .expect("planner");
+
+    struct CountingBackend {
+        screen: Snapshot,
+        performed: Vec<Action>,
+    }
+    impl Backend for CountingBackend {
+        fn observe(&mut self) -> Result<Snapshot, String> {
+            Ok(self.screen.clone())
+        }
+        fn perform(&mut self, a: &Action, _: &Snapshot, _: Mode, _: &AtomicBool) -> Outcome {
+            self.performed.push(a.clone());
+            Outcome::Done("clicked once".into())
+        }
+    }
+    struct NoopHuman(Vec<Option<String>>);
+    impl Human for NoopHuman {
+        fn approve(&mut self, _: &str, _: &str) -> bool {
+            false
+        }
+        fn ask(&mut self, _: &str) -> Option<String> {
+            None
+        }
+        fn notify(&mut self, _: &str) {}
+        fn on_step_metrics(&mut self, m: exec_core::engine::StepMetrics) {
+            self.0.push(m.attempt_summary);
+        }
+    }
+
+    let mut backend = CountingBackend {
+        screen: sample_screen(),
+        performed: Vec::new(),
+    };
+    let mut human = NoopHuman(Vec::new());
+    let result = run(
+        "click once then finish",
+        Mode::Drive,
+        &mut backend,
+        &mut planner,
+        &mut human,
+        &PolicyConfig::default(),
+        &AtomicBool::new(false),
+    );
+    assert_eq!(result, TaskResult::Done("done via backup".into()));
+    // Action from step 1 ran EXACTLY once — failover never re-executed it.
+    assert_eq!(backend.performed.len(), 1);
+    assert_eq!(
+        backend.performed[0],
+        Action::Click {
+            element: 1,
+            right: false,
+            double: false
+        }
+    );
+    assert_eq!(human.0.len(), 2);
+    assert!(human.0[0]
+        .as_deref()
+        .unwrap()
+        .contains("gemini/gemini-primary ok"));
+    assert!(human.0[1]
+        .as_deref()
+        .unwrap()
+        .contains("gemini/gemini-primary unavailable"));
+    assert!(human.0[1]
+        .as_deref()
+        .unwrap()
+        .contains("-> groq/groq-backup ok"));
+}
+
+#[test]
+fn parse_action_normalizes_safe_quirks_and_last_result_is_highlighted() {
+    // Stringified int + null optional booleans normalize safely.
+    assert_eq!(
+        parse_action(
+            "click",
+            json!({ "element": "3", "right": null, "double": "false" })
+        )
+        .unwrap(),
+        Action::Click {
+            element: 3,
+            right: false,
+            double: false
+        }
+    );
+    assert_eq!(
+        parse_action("click_point", json!({ "x": "120", "y": "45" })).unwrap(),
+        Action::ClickPoint { x: 120, y: 45 }
+    );
+    assert_eq!(
+        parse_action("finish", json!({ "success": "true", "summary": "done" })).unwrap(),
+        Action::Finish {
+            success: true,
+            summary: "done".into()
+        }
+    );
+    // Unknown tools and extra unknown fields are still rejected.
+    assert!(matches!(
+        parse_action("run_shell", json!({ "cmd": "dir" })),
+        Err(ConnectorError::UnknownTool(_))
+    ));
+    assert!(matches!(
+        parse_action("click", json!({ "element": 1, "extra": true })),
+        Err(ConnectorError::InvalidArgs(_))
+    ));
+
+    // LAST RESULT highlights the most recent log entry without dropping it first.
+    let screen = sample_screen();
+    let logs = vec![
+        "OK: step 1".to_string(),
+        "OK: step 2".to_string(),
+        "NO CHANGE: click button \"Next\" in app.exe".to_string(),
+    ];
+    let turn = Turn {
+        goal: "finish flow",
+        mode: Mode::Drive,
+        outline: &[],
+        log: &logs,
+        screen: &screen,
+        image: None,
+    };
+    let msg = format_user_message(&turn, 4000);
+    assert!(msg.contains("LAST RESULT: NO CHANGE: click button \"Next\" in app.exe"));
+    assert!(msg.contains("OK: step 1"));
+    assert!(msg.contains("OK: step 2"));
+}

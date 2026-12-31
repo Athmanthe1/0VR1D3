@@ -116,4 +116,5 @@ jobs:
             target/release/examples/m4_bg_test.exe
             target/release/examples/m5_drive_test.exe
             target/release/examples/m6_paint_test.exe
+            target/release/examples/m7_planner_bench.exe
             target/release/bundle/nsis/*.exe

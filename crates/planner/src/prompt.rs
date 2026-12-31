@@ -376,6 +376,10 @@ fn to_gemini_schema(val: Value) -> Value {
 }
 
 /// Parse a provider tool call `{ name, args }` into a validated `exec_core::types::Action`.
+///
+/// Safely normalizes common LLM formatting quirks (stringified numbers/booleans for known
+/// typed fields and `null` optional booleans on `click`) while still strictly rejecting
+/// unknown tools and unknown/extra fields via `Action`'s `deny_unknown_fields`.
 pub fn parse_action(name: &str, args: Value) -> Result<Action, ConnectorError> {
     if !TOOL_NAMES.contains(&name) {
         return Err(ConnectorError::UnknownTool(name.to_string()));
@@ -389,9 +393,57 @@ pub fn parse_action(name: &str, args: Value) -> Result<Action, ConnectorError> {
             )));
         }
     };
+    normalize_known_args(name, &mut obj);
     obj.insert("tool".to_string(), Value::String(name.to_string()));
     serde_json::from_value::<Action>(Value::Object(obj))
         .map_err(|e| ConnectorError::InvalidArgs(format!("{name}: {e}")))
+}
+
+fn normalize_known_args(tool: &str, obj: &mut Map<String, Value>) {
+    // Coerce stringified integers strictly for known integer fields.
+    let int_fields: &[&str] = match tool {
+        "focus_window" => &["window"],
+        "click" | "set_text" | "scroll" | "point_at" => &["element"],
+        "wait_for" => &["seconds"],
+        "click_point" => &["x", "y"],
+        _ => &[],
+    };
+    for &field in int_fields {
+        if let Some(Value::String(s)) = obj.get(field) {
+            if let Ok(n) = s.trim().parse::<i64>() {
+                obj.insert(field.to_string(), json!(n));
+            }
+        }
+    }
+
+    // Drop explicit `null` for optional click booleans so serde defaults them to `false`.
+    if tool == "click" {
+        for field in ["right", "double"] {
+            if matches!(obj.get(field), Some(Value::Null)) {
+                obj.remove(field);
+            }
+        }
+    }
+
+    // Coerce stringified booleans strictly for known boolean fields.
+    let bool_fields: &[&str] = match tool {
+        "click" => &["right", "double"],
+        "finish" => &["success"],
+        _ => &[],
+    };
+    for &field in bool_fields {
+        if let Some(Value::String(s)) = obj.get(field) {
+            match s.trim().to_ascii_lowercase().as_str() {
+                "true" => {
+                    obj.insert(field.to_string(), Value::Bool(true));
+                }
+                "false" => {
+                    obj.insert(field.to_string(), Value::Bool(false));
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
 /// Estimate token count conservatively from character length.
@@ -513,49 +565,57 @@ fn format_element_line(
     }
 }
 
-fn assemble_turn_message(
-    goal: &str,
-    mode: &str,
-    plan_lines: &[String],
-    log_lines: &[String],
-    screen_header: &str,
-    element_lines: &[String],
+struct TurnSections<'a> {
+    goal: &'a str,
+    mode: &'a str,
+    plan_lines: &'a [String],
+    log_lines: &'a [String],
+    last_result: Option<&'a str>,
+    screen_header: &'a str,
+    element_lines: &'a [String],
     truncated_elements: usize,
-) -> String {
+}
+
+fn assemble_turn_message(s: &TurnSections<'_>) -> String {
     let mut out = String::new();
     out.push_str("GOAL: ");
-    out.push_str(goal);
+    out.push_str(s.goal);
     out.push('\n');
     out.push_str("MODE: ");
-    out.push_str(mode);
-    if mode == "Guide" {
+    out.push_str(s.mode);
+    if s.mode == "Guide" {
         out.push_str(
             " (Guide mode can only point with point_at; never click, type, or press keys)",
         );
     }
     out.push('\n');
-    if !plan_lines.is_empty() {
+    if !s.plan_lines.is_empty() {
         out.push_str("PLAN:\n");
-        for line in plan_lines {
+        for line in s.plan_lines {
             out.push_str("- ");
             out.push_str(line);
             out.push('\n');
         }
     }
-    if !log_lines.is_empty() {
+    if !s.log_lines.is_empty() {
         out.push_str("LOG:\n");
-        for line in log_lines {
+        for line in s.log_lines {
             out.push_str(line);
             out.push('\n');
         }
     }
-    out.push_str(screen_header);
-    for line in element_lines {
+    if let Some(last) = s.last_result {
+        out.push_str("LAST RESULT: ");
+        out.push_str(last);
+        out.push('\n');
+    }
+    out.push_str(s.screen_header);
+    for line in s.element_lines {
         out.push('\n');
         out.push_str(line);
     }
-    if truncated_elements > 0 {
-        out.push_str(&format!("\n... ({truncated_elements} more)"));
+    if s.truncated_elements > 0 {
+        out.push_str(&format!("\n... ({} more)", s.truncated_elements));
     }
     out
 }
@@ -575,11 +635,20 @@ pub fn format_user_message(turn: &Turn<'_>, max_chars: usize) -> String {
         .map(|l| truncate_chars(l, 160))
         .collect();
 
+    let last_result: Option<String> = turn
+        .log
+        .last()
+        .map(|l| truncate_chars(l, MAX_LOG_LINE_CHARS));
+    // Keep up to the 12 most recent lines in LOG, avoiding duplicating the very last line
+    // if it's already highlighted in `LAST RESULT:` when trimming gets tight.
     let log_start = turn.log.len().saturating_sub(MAX_LOG_LINES);
     let mut log_lines: Vec<String> = turn.log[log_start..]
         .iter()
         .map(|l| truncate_chars(l, MAX_LOG_LINE_CHARS))
         .collect();
+    if last_result.is_some() && !log_lines.is_empty() {
+        log_lines.pop();
+    }
 
     let compressed = compress_snapshot_elements(turn.screen);
     let mut max_name = 80usize;
@@ -600,32 +669,29 @@ pub fn format_user_message(turn: &Turn<'_>, max_chars: usize) -> String {
             .collect()
     };
 
+    let render = |plan: &[String], log: &[String], els: &[String], trunc: usize| {
+        assemble_turn_message(&TurnSections {
+            goal: turn.goal,
+            mode: &mode_str,
+            plan_lines: plan,
+            log_lines: log,
+            last_result: last_result.as_deref(),
+            screen_header: &screen_header,
+            element_lines: els,
+            truncated_elements: trunc,
+        })
+    };
+
     let mut element_lines = build_elements(&compressed, max_name, max_val);
-    let mut msg = assemble_turn_message(
-        turn.goal,
-        &mode_str,
-        &plan_lines,
-        &log_lines,
-        &screen_header,
-        &element_lines,
-        0,
-    );
+    let mut msg = render(&plan_lines, &log_lines, &element_lines, 0);
     if msg.chars().count() <= max_chars {
         return msg;
     }
 
-    // Step 1: Drop oldest log lines first while over budget.
+    // Step 1: Drop oldest log lines first while over budget (preserving `LAST RESULT`).
     while !log_lines.is_empty() && msg.chars().count() > max_chars {
         log_lines.remove(0);
-        msg = assemble_turn_message(
-            turn.goal,
-            &mode_str,
-            &plan_lines,
-            &log_lines,
-            &screen_header,
-            &element_lines,
-            0,
-        );
+        msg = render(&plan_lines, &log_lines, &element_lines, 0);
     }
     if msg.chars().count() <= max_chars {
         return msg;
@@ -636,37 +702,19 @@ pub fn format_user_message(turn: &Turn<'_>, max_chars: usize) -> String {
         max_name = name_cap;
         max_val = val_cap;
         element_lines = build_elements(&compressed, max_name, max_val);
-        msg = assemble_turn_message(
-            turn.goal,
-            &mode_str,
-            &plan_lines,
-            &log_lines,
-            &screen_header,
-            &element_lines,
-            0,
-        );
+        msg = render(&plan_lines, &log_lines, &element_lines, 0);
         if msg.chars().count() <= max_chars {
             return msg;
         }
     }
 
     // Step 3: Cap trailing screen elements.
-    let total_elements = element_lines.len();
     let mut truncated = 0usize;
     while !element_lines.is_empty() && msg.chars().count() > max_chars {
         element_lines.pop();
         truncated += 1;
-        msg = assemble_turn_message(
-            turn.goal,
-            &mode_str,
-            &plan_lines,
-            &log_lines,
-            &screen_header,
-            &element_lines,
-            truncated,
-        );
+        msg = render(&plan_lines, &log_lines, &element_lines, truncated);
     }
-    let _ = total_elements;
     if msg.chars().count() <= max_chars {
         return msg;
     }
@@ -674,15 +722,7 @@ pub fn format_user_message(turn: &Turn<'_>, max_chars: usize) -> String {
     // Step 4: Trim plan lines as final fallback.
     while !plan_lines.is_empty() && msg.chars().count() > max_chars {
         plan_lines.pop();
-        msg = assemble_turn_message(
-            turn.goal,
-            &mode_str,
-            &plan_lines,
-            &log_lines,
-            &screen_header,
-            &element_lines,
-            truncated,
-        );
+        msg = render(&plan_lines, &log_lines, &element_lines, truncated);
     }
 
     if msg.chars().count() > max_chars {

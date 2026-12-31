@@ -9,6 +9,10 @@ exec-core = { version = "0.1.0", path = "../exec-core" }
 png = "0.18.1"
 zeroize = { version = "1.9.2", features = ["std"] }
 
+[dev-dependencies]
+planner = { version = "0.1.0", path = "../planner" }
+tokio = { version = "1.55.1", features = ["rt", "rt-multi-thread", "time"] }
+
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.101.0", features = [
     "Graphics_Capture",

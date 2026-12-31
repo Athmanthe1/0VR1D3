@@ -399,6 +399,60 @@ pub fn scale_for_dpi(px_at_96: i32, dpi: u32) -> i32 {
     ((px_at_96 as i64 * clamped_dpi + 48) / 96).max(1) as i32
 }
 
+/// Filter a foreground window candidate so 0VR1D3's own windows are never recorded
+/// as `last_external_hwnd`.
+pub fn filter_external_hwnd(hwnd: isize, pid: u32, own_pid: u32) -> Option<isize> {
+    if hwnd == 0 || pid == 0 || pid == own_pid {
+        None
+    } else {
+        Some(hwnd)
+    }
+}
+
+/// Returns `true` if `app` is a known desktop web browser executable (lowercase).
+pub fn is_browser_app(app: &str) -> bool {
+    matches!(
+        app.to_ascii_lowercase().as_str(),
+        "chrome.exe"
+            | "msedge.exe"
+            | "firefox.exe"
+            | "brave.exe"
+            | "opera.exe"
+            | "vivaldi.exe"
+            | "arc.exe"
+            | "zen.exe"
+            | "chromium.exe"
+    )
+}
+
+/// Returns `true` if a top-level window's executable name or title plausibly matches
+/// a launched Start Menu app name or original query.
+pub fn window_matches_app_query(win: &WindowInfo, query: &str) -> bool {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return false;
+    }
+    let app_lower = win.app.to_ascii_lowercase();
+    let app_stem = app_lower.strip_suffix(".exe").unwrap_or(&app_lower);
+    let title_lower = win.title.to_ascii_lowercase();
+    app_lower.contains(&q)
+        || q.contains(app_stem) && app_stem.len() >= 3
+        || title_lower.contains(&q)
+}
+
+/// Clear fallback snapshot returned when the locked target window closes mid-task
+/// so the planner can recover via `list_windows`, `focus_window`, or `open_app`
+/// instead of crashing or silently redirecting input to an unrelated window.
+pub fn target_closed_snapshot() -> Snapshot {
+    Snapshot {
+        app: "none".into(),
+        title: "target window closed - call list_windows, focus_window, or open_app".into(),
+        elevated: false,
+        own_window: false,
+        elements: Vec::new(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -706,5 +760,41 @@ mod tests {
         assert_eq!(snap.elements[2].id, 3);
         assert!(snap.elements[2].is_password);
         assert_eq!(snap.elements[2].value, None);
+    }
+
+    #[test]
+    fn external_hwnd_filter_and_handoff_helpers() {
+        // Reject null handle, pid 0, and own-process windows.
+        assert_eq!(filter_external_hwnd(0, 1234, 9999), None);
+        assert_eq!(filter_external_hwnd(0x100, 0, 9999), None);
+        assert_eq!(filter_external_hwnd(0x100, 9999, 9999), None);
+        assert_eq!(filter_external_hwnd(0x100, 1234, 9999), Some(0x100));
+
+        // Browser detection.
+        assert!(is_browser_app("chrome.exe"));
+        assert!(is_browser_app("MSEDGE.EXE"));
+        assert!(is_browser_app("firefox.exe"));
+        assert!(!is_browser_app("notepad.exe"));
+
+        // App-name matching for open_app window handoff.
+        let calc = WindowInfo {
+            index: 1,
+            hwnd: 0x200,
+            pid: 555,
+            app: "calculatorapp.exe".into(),
+            title: "Calculator".into(),
+            elevated: false,
+            own_window: false,
+        };
+        assert!(window_matches_app_query(&calc, "Calculator"));
+        assert!(window_matches_app_query(&calc, "calc"));
+        assert!(!window_matches_app_query(&calc, "Paint"));
+
+        // Closed-target recovery snapshot gives clear planner guidance with zero stale elements.
+        let closed = target_closed_snapshot();
+        assert_eq!(closed.app, "none");
+        assert!(closed.title.contains("list_windows"));
+        assert!(closed.elements.is_empty());
+        assert!(!closed.own_window);
     }
 }

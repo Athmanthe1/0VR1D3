@@ -377,3 +377,46 @@ M6 (`m6_paint_test.exe`) passed on Windows. Fixed the three exact Win32 issues s
    - Added `MOUSE_PAUSE_DEADZONE_PX = 8` with start/resume cursor anchor so tiny optical jitter and trailing `LeftUp` never falsely pause `Drive`.
    - Added `wait_until_start_keys_released()` (waits until physical `VK_RETURN` and all modifiers are up) and called it **before** `start_new_task(true)` in both `src-tauri` (on the spawned engine thread) and `m5_drive_test.rs`.
 - **Verification (Linux Host):** `cargo fmt --all -- --check` PASS, `cargo clippy --workspace --all-targets -- -D warnings` PASS (`No issues found`), `cargo test --workspace` PASS (`63 passed (9 suites, 0.63s)` — added `ascii_vk_vs_unicode_classification_and_shift_raii_tracking` and `escape_and_key_up_never_pause_drive_mode`, plus updated `drive_mode_pauses_on_physical_input_only` for the 8 px deadzone). All Win32 API signatures verified directly against `windows-0.101.0` crate source (`HKL` lives inside `Win32::UI::Input::KeyboardAndMouse`).
+
+---
+
+## Step 7 — End-to-End Real Planner, Target Tracking, Live Orb HUD, History Log & 10-Task Benchmark (Spec M7)
+**Status:** PASS on Linux host (`69/69` workspace tests, clippy/fmt/tsc/build green; Win32 dialog APIs verified directly against `windows-0.101.0` crate source). Windows MSVC CI build and live 10-task `m7_planner_bench.exe` run pending push & Windows run.
+
+### Completed
+- **Phase 1 — Real-World Target Window Tracking (`crates/windows-backend`):**
+  - Added cross-platform helpers in `model.rs` (re-exported in `lib.rs`): `filter_external_hwnd`, `is_browser_app`, `window_matches_app_query`, and `target_closed_snapshot`.
+  - Added `#[cfg(windows)]` `capture_foreground_external_hwnd`, `is_valid_window_hwnd`, and `resolve_active_dialog_hwnd` (`GetLastActivePopup`, `GW_ENABLEDPOPUP`, `IsWindowEnabled`, `GW_OWNER` chain, and `#32770` same-PID dialog detection — APIs verified directly against `windows-0.101.0` crate source).
+  - Updated `WindowsBackend::observe()` and action resolvers so owned popup/modal dialogs (Save As, Confirm, Find) are transparently observed and acted upon without losing the owner HWND when the dialog closes.
+  - Upgraded `perform_open_app` (200 ms poll up to 5 s, prefers matching new window -> any new eligible window -> matching existing window) and `perform_open_url` (200 ms poll up to 5 s switching to new/active/existing browser window).
+  - Graceful target recovery: if the locked target window closes mid-task, `observe()` clears the closed handle and returns `target_closed_snapshot()` so the planner can recover via `list_windows` / `focus_window` / `open_app` instead of crashing or redirecting input to an unrelated window.
+- **Phase 2 — Vision Switching, Failover & Prompt Reliability (`crates/planner`):**
+  - Added `ProviderTarget::with_vision_model` and `model_for_turn(has_image)` so turns with `Turn::image.is_some()` route automatically to the selected `vision_model` (falling back to `planner_model` when unset) and surface the exact model used in `attempt_summary`.
+  - Extended `MultiProviderPlanner` (`outline` and `next_action`) to fail over immediately from primary to backup on `ModelUnavailable` (404 / `limit: 0`) in addition to `RateLimited` and `Network` timeout (15 s primary timeout when backup exists), without duplicating executed actions.
+  - Added `LAST RESULT:` highlight in `prompt.rs` (refactored via `TurnSections` to keep clippy clean; preserved across oldest-log trimming within the 6,000-token budget).
+  - Added safe JSON argument normalization (`normalize_known_args`) for stringified integers/booleans and `null` optional click booleans while strictly keeping `TOOL_NAMES` validation and `Action`'s `deny_unknown_fields`.
+- **Phase 3 — `Human::ask`, Live `OrbWindow` HUD, `last_external_hwnd` & On-Disk History (`src-tauri` + `src/`):**
+  - Added `src-tauri/src/ask_channel.rs` (`AskManager` over `tokio::sync::oneshot`, 120 s default timeout, cancel-safe on Stop/Esc ×2) and wired `TauriHuman::ask`, `get_pending_ask`, `submit_ask_reply`, and `ovr1d3://ask` inline reply card inside `CommandBarWindow`.
+  - Wired `last_external_hwnd` capture before showing/focusing `CommandBarWindow` / `SettingsWindow` (via tray, orb, or commands) and hid `CommandBarWindow` automatically before `Guide`/`Background`/`Drive` starts (restoring focus only in `Drive`/`Guide`, never in `Background`) so 0VR1D3 never steals focus or triggers `"covered"` hit-tests.
+  - Wired live `OrbWindow` HUD states (`idle`, `thinking`, `waiting_approval`, `paused`, `done`, `failed`, `stopped`) with 1-line step caption, mode eyebrow, `observe Xms · llm Yms` pill, click-while-paused Resume/Stop actions, and immediate `"stopped by user"` reset on Stop.
+  - Added `src-tauri/src/history.rs` persisting redacted summaries to `%LOCALAPPDATA%\0VR1D3\history.jsonl` (Windows) / `$XDG_DATA_HOME/0VR1D3/history.jsonl` (Linux) with `get_task_history` and `clear_task_history` Tauri commands and a read-only **Recent Runs** section in `SettingsWindow`.
+  - Wired both `planner_model` and optional `vision_model` for primary & backup providers in `start_task`.
+- **Phase 4 — 10-Task M7 Benchmark Runner & CI:**
+  - Added `planner` + `tokio` under `[dev-dependencies]` in `crates/windows-backend/Cargo.toml` and created `crates/windows-backend/examples/m7_planner_bench.rs` covering 10 safe everyday Windows tasks (`--task N`, `--provider gemini|groq`, env var -> `SecretStore` key loading, live `/models` discovery, scoreboard vs. `>= 8/10` M7 gate).
+  - Updated `.github/workflows/ci.yml` (`windows-build`) to upload `m7_planner_bench.exe` in `ovr1d3-windows-x86_64`.
+
+### Verification Summary (Linux Host — Fedora 45)
+- `cargo fmt --all -- --check`: **PASS** (exit 0)
+- `cargo clippy --workspace --all-targets -- -D warnings`: **PASS** (`No issues found`)
+- `cargo test --workspace`: **PASS** (`69 passed (9 suites, 0.79s)`)
+  - New tests (6):
+    - `crates/planner/src/tests.rs`: `vision_model_routing_switches_only_when_image_is_present`, `multi_step_failover_on_model_unavailable_does_not_duplicate_actions`, `parse_action_normalizes_safe_quirks_and_last_result_is_highlighted`
+    - `crates/windows-backend/src/model.rs`: `external_hwnd_filter_and_handoff_helpers`
+    - `src-tauri/src/ask_channel.rs`: `ask_channel_delivers_answer_cancel_and_timeout`
+    - `src-tauri/src/history.rs`: `history_store_redacts_secrets_passwords_and_blocked_windows`
+- `npx tsc --noEmit`: **PASS** (`No errors found`)
+- `npm run build`: **PASS** (`vite v8.4.6` built in `216ms`; `dist/assets/index-igg01y63.js 368.46 kB`)
+
+### Open Issues / Next Milestone
+- Windows MSVC compilation and live 10-task `m7_planner_bench.exe` testing (target: `>= 8 / 10` everyday tasks passing) plus verifying `ovr1d3.exe` live orb HUD, `ask_user`, and `history.jsonl` await push + CI artifact run on Windows.
+- Next milestone after Step 7 passes on Windows: **Step 8** — Push-to-talk (Groq Whisper + Gemini fallback) & Windows TTS.

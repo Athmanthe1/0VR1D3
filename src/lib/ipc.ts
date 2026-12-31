@@ -34,15 +34,44 @@ export interface StepMetrics {
   attempt_summary?: string | null;
 }
 
+/** Live lifecycle states emitted to `OrbWindow` and `CommandBarWindow`. */
+export type TaskStatus =
+  | "idle"
+  | "thinking"
+  | "waiting_approval"
+  | "paused"
+  | "done"
+  | "stopped"
+  | "failed";
+
 /** Live status event emitted during task execution. */
 export interface TaskUpdate {
-  status: "running" | "done" | "stopped" | "failed";
+  status: TaskStatus;
   mode: Mode;
   previous_step: string | null;
   active_step: string;
   summary: string;
   metrics: StepMetrics | null;
   paused?: boolean;
+}
+
+/** Inline question payload emitted when the planner calls `ask_user`. */
+export interface AskPayload {
+  token: number;
+  question: string;
+  timeout_secs: number;
+}
+
+/** Read-only task history entry loaded from `%LOCALAPPDATA%\0VR1D3\history.jsonl`. */
+export interface HistoryEntry {
+  timestamp_ms: number;
+  goal: string;
+  mode: Mode;
+  status: "done" | "stopped" | "failed";
+  summary: string;
+  steps: number;
+  total_ms: number;
+  provider_model?: string | null;
 }
 
 /** Details rendered inside the lazy `ApprovalCardWindow`. */
@@ -121,6 +150,13 @@ export const ipc = {
   stopTask: () => invoke<void>("stop_task"),
   resumeTask: () => invoke<void>("resume_task"),
 
+  getPendingAsk: () => invoke<AskPayload | null>("get_pending_ask"),
+  submitAskReply: (token: number, reply: string | null) =>
+    invoke<void>("submit_ask_reply", { token, reply }),
+
+  getTaskHistory: () => invoke<HistoryEntry[]>("get_task_history"),
+  clearTaskHistory: () => invoke<void>("clear_task_history"),
+
   getPendingApproval: () =>
     invoke<ApprovalPayload | null>("get_pending_approval"),
   submitApproval: (
@@ -141,6 +177,8 @@ export const ipc = {
     listen<AppConfigSnapshot>("ovr1d3://state", (event) => cb(event.payload)),
   onTaskUpdate: (cb: (update: TaskUpdate) => void): Promise<UnlistenFn> =>
     listen<TaskUpdate>("ovr1d3://task", (event) => cb(event.payload)),
+  onAskRequest: (cb: (payload: AskPayload | null) => void): Promise<UnlistenFn> =>
+    listen<AskPayload | null>("ovr1d3://ask", (event) => cb(event.payload)),
   onApprovalWarning: (cb: (msg: string) => void): Promise<UnlistenFn> =>
     listen<string>("ovr1d3://approval-warning", (event) => cb(event.payload)),
 };

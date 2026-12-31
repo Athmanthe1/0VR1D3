@@ -7,8 +7,8 @@
 
 use crate::input_math::is_win32_edit_class;
 use crate::model::{
-    control_type_to_role, finalize_snapshot, is_window_blocked, should_keep_element, WindowInfo,
-    MAX_ELEMENTS, MAX_WALK_NODES, UIA_TIMEOUT_MS,
+    control_type_to_role, filter_external_hwnd, finalize_snapshot, is_window_blocked,
+    should_keep_element, WindowInfo, MAX_ELEMENTS, MAX_WALK_NODES, UIA_TIMEOUT_MS,
 };
 use exec_core::policy::Config as PolicyConfig;
 use exec_core::types::{Direction, Element, Rect, Snapshot};
@@ -54,14 +54,15 @@ use windows::Win32::UI::Accessibility::{
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, EnumWindows, GetAncestor, GetClassNameW, GetForegroundWindow,
-    GetSystemMetrics, GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW,
-    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
-    SendMessageTimeoutW, SetForegroundWindow, SetWindowDisplayAffinity, ShowWindow,
-    WindowFromPoint, GA_ROOT, GWL_EXSTYLE, GW_OWNER, SMTO_ABORTIFHUNG, SM_CXVIRTUALSCREEN,
-    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_RESTORE, WDA_EXCLUDEFROMCAPTURE,
-    WM_SETTEXT, WS_EX_TOOLWINDOW,
+    GetLastActivePopup, GetSystemMetrics, GetWindow, GetWindowLongPtrW, GetWindowRect,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
+    IsWindowVisible, SendMessageTimeoutW, SetForegroundWindow, SetWindowDisplayAffinity,
+    ShowWindow, WindowFromPoint, GA_ROOT, GWL_EXSTYLE, GW_ENABLEDPOPUP, GW_OWNER, SMTO_ABORTIFHUNG,
+    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_RESTORE,
+    WDA_EXCLUDEFROMCAPTURE, WM_SETTEXT, WS_EX_TOOLWINDOW,
 };
 
 use crate::model::VirtualDesktop;
@@ -371,6 +372,131 @@ fn is_valid_window(hwnd_raw: isize) -> bool {
     }
     let hwnd = HWND(hwnd_raw as *mut c_void);
     unsafe { IsWindow(Some(hwnd)).as_bool() }
+}
+
+/// Public wrapper checking whether a raw HWND still refers to an open window.
+pub fn is_valid_window_hwnd(hwnd_raw: isize) -> bool {
+    is_valid_window(hwnd_raw)
+}
+
+/// Return the currently focused external (non-0VR1D3) top-level HWND, if any.
+pub fn capture_foreground_external_hwnd() -> Option<isize> {
+    let own_pid = unsafe { GetCurrentProcessId() };
+    let fg_raw = unsafe { GetForegroundWindow() };
+    if fg_raw.is_invalid() {
+        return None;
+    }
+    let root = unsafe { GetAncestor(fg_raw, GA_ROOT) };
+    let candidate = if !root.is_invalid() { root } else { fg_raw };
+    let cand_pid = window_pid(candidate);
+    let raw = filter_external_hwnd(candidate.0 as isize, cand_pid, own_pid)?;
+    if !is_valid_window(raw) {
+        return None;
+    }
+    Some(raw)
+}
+
+fn is_hwnd_owned_by(hwnd: HWND, owner_target: HWND) -> bool {
+    let mut current = hwnd;
+    for _ in 0..8 {
+        let Ok(owner) = (unsafe { GetWindow(current, GW_OWNER) }) else {
+            return false;
+        };
+        if owner.is_invalid() {
+            return false;
+        }
+        if owner.0 == owner_target.0 {
+            return true;
+        }
+        current = owner;
+    }
+    false
+}
+
+struct SamePidDialogSearch {
+    base_hwnd: HWND,
+    base_pid: u32,
+    own_pid: u32,
+    found: Option<isize>,
+}
+
+unsafe extern "system" fn find_same_pid_dialog_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let state = unsafe { &mut *(lparam.0 as *mut SamePidDialogSearch) };
+    if hwnd.is_invalid() || hwnd.0 == state.base_hwnd.0 {
+        return BOOL(1);
+    }
+    let visible = unsafe { IsWindowVisible(hwnd).as_bool() };
+    let enabled = unsafe { IsWindowEnabled(hwnd).as_bool() };
+    if !visible || !enabled || is_window_cloaked(hwnd) {
+        return BOOL(1);
+    }
+    let pid = window_pid(hwnd);
+    if pid == 0 || pid == state.own_pid || pid != state.base_pid {
+        return BOOL(1);
+    }
+    let owned = is_hwnd_owned_by(hwnd, state.base_hwnd);
+    let is_std_dialog = window_class(hwnd) == "#32770";
+    if owned || is_std_dialog {
+        let title = window_title(hwnd);
+        if !title.trim().is_empty() || is_std_dialog {
+            state.found = Some(hwnd.0 as isize);
+            return BOOL(0);
+        }
+    }
+    BOOL(1)
+}
+
+/// If the target process has opened a visible, enabled popup or modal dialog
+/// (e.g., Save As, Confirm, Find), return that active dialog HWND so `observe()`
+/// and `perform()` transparently operate on the dialog and return to the owner
+/// window once the dialog closes.
+pub fn resolve_active_dialog_hwnd(base_hwnd_raw: isize) -> isize {
+    if !is_valid_window(base_hwnd_raw) {
+        return base_hwnd_raw;
+    }
+    let own_pid = unsafe { GetCurrentProcessId() };
+    let base_info = window_info_for_hwnd(base_hwnd_raw, 1);
+    if base_info.own_window || base_info.pid == 0 {
+        return base_hwnd_raw;
+    }
+    let base_hwnd = HWND(base_hwnd_raw as *mut c_void);
+
+    let is_usable = |cand: HWND| -> bool {
+        if cand.is_invalid() || cand.0 as isize == base_hwnd_raw {
+            return false;
+        }
+        let pid = window_pid(cand);
+        if pid == 0 || pid == own_pid || pid != base_info.pid {
+            return false;
+        }
+        let visible = unsafe { IsWindowVisible(cand).as_bool() };
+        let enabled = unsafe { IsWindowEnabled(cand).as_bool() };
+        visible && enabled && !is_window_cloaked(cand)
+    };
+
+    let last_popup = unsafe { GetLastActivePopup(base_hwnd) };
+    if is_usable(last_popup) {
+        return last_popup.0 as isize;
+    }
+    if let Ok(enabled_popup) = unsafe { GetWindow(base_hwnd, GW_ENABLEDPOPUP) } {
+        if is_usable(enabled_popup) {
+            return enabled_popup.0 as isize;
+        }
+    }
+
+    let mut search = SamePidDialogSearch {
+        base_hwnd,
+        base_pid: base_info.pid,
+        own_pid,
+        found: None,
+    };
+    let _ = unsafe {
+        EnumWindows(
+            Some(find_same_pid_dialog_cb),
+            LPARAM(&mut search as *mut SamePidDialogSearch as isize),
+        )
+    };
+    search.found.unwrap_or(base_hwnd_raw)
 }
 
 fn is_candidate_top_window(hwnd: HWND) -> bool {

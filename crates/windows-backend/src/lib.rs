@@ -26,9 +26,9 @@ pub mod uia_worker;
 pub mod wgc_capture;
 
 pub use backend::{
-    describe_window_hwnd, enable_per_monitor_dpi_aware, get_window_rect, list_desktop_windows,
-    set_window_exclude_from_capture, start_input_hooks, wait_until_start_keys_released,
-    InputHookHandle, WindowsBackend,
+    capture_foreground_external_hwnd, describe_window_hwnd, enable_per_monitor_dpi_aware,
+    focus_window_hwnd, get_window_rect, list_desktop_windows, set_window_exclude_from_capture,
+    start_input_hooks, wait_until_start_keys_released, InputHookHandle, WindowsBackend,
 };
 pub use input_math::{
     classify_char_input, compute_scaled_dimensions, downscale_bgra_to_rgba, encode_rgba_png,
@@ -40,8 +40,9 @@ pub use input_math::{
     TYPING_CHUNK_CHARS, UNICODE_CHAR_PACING_MS, VK_CHAR_PACING_MS,
 };
 pub use model::{
-    compute_overlay_layout, finalize_snapshot, format_overlay_label, format_window_list,
-    sanitize_element, scale_for_dpi, snapshot_contains_text, snapshot_fingerprint, truncate_chars,
+    compute_overlay_layout, filter_external_hwnd, finalize_snapshot, format_overlay_label,
+    format_window_list, is_browser_app, sanitize_element, scale_for_dpi, snapshot_contains_text,
+    snapshot_fingerprint, target_closed_snapshot, truncate_chars, window_matches_app_query,
     OverlayLayout, VirtualDesktop, WindowInfo, MAX_ELEMENTS, MAX_NAME_CHARS, MAX_VALUE_CHARS,
 };
 pub use safety_state::{

@@ -1,6 +1,7 @@
 import { type FormEvent, useEffect, useState } from "react";
 import {
   type AppConfigSnapshot,
+  type HistoryEntry,
   type ModelInfo,
   PROVIDER_OPTIONS,
   type Provider,
@@ -20,6 +21,7 @@ export function SettingsWindow() {
   const [modelsByProvider, setModelsByProvider] = useState<
     Partial<Record<Provider, ModelInfo[]>>
   >({});
+  const [history, setHistory] = useState<HistoryEntry[]>([]);
   const [busy, setBusy] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<Feedback | null>(null);
 
@@ -31,6 +33,9 @@ export function SettingsWindow() {
       setConfig(snap);
       setProvider(snap.active_provider);
     });
+    void ipc.getTaskHistory().then((entries) => {
+      if (mounted) setHistory(entries);
+    });
     const unlistenPromise = ipc.onStateChange((snap) => {
       if (mounted) setConfig(snap);
     });
@@ -40,6 +45,15 @@ export function SettingsWindow() {
       void unlistenPromise.then((u) => u());
     };
   }, []);
+
+  async function handleClearHistory() {
+    try {
+      await ipc.clearTaskHistory();
+      setHistory([]);
+    } catch (err) {
+      setFeedback({ tone: "error", message: formatError(err) });
+    }
+  }
 
   const hasKey = Boolean(config?.key_status[provider]);
   const liveModels = modelsByProvider[provider] ?? [];
@@ -380,6 +394,7 @@ export function SettingsWindow() {
 
         <p className="border-t border-[var(--border-hairline)] pt-3 text-[12px] text-[var(--text-secondary)]">
           Screen content outside blocked apps is sent to your chosen provider.
+          If both Gemini and Groq have a saved key and model, the other provider acts as automatic backup.
           <span className="ml-1 text-[var(--text-muted)]">
             NVIDIA NIM and OpenRouter arrive in Step 10.
           </span>
@@ -394,6 +409,81 @@ export function SettingsWindow() {
           <li>Esc twice cancels immediately; Send, Delete, Pay, and Install always require physical click approval.</li>
           <li>Password fields, shells, password managers, elevated windows, and 0VR1D3 windows are hard-blocked.</li>
         </ul>
+      </section>
+
+      {/* Section 3: Local Task History (read-only JSONL written by Rust) */}
+      <section className="space-y-3 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-5">
+        <div className="flex items-center justify-between gap-2">
+          <div>
+            <h2 className="text-[14px] font-medium">Recent Runs</h2>
+            <p className="mt-0.5 text-[12px] text-[var(--text-secondary)]">
+              Stored locally on disk with secrets and blocked window titles redacted.
+            </p>
+          </div>
+          {history.length > 0 && (
+            <button
+              type="button"
+              onClick={() => void handleClearHistory()}
+              className="shrink-0 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2.5 py-1 text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            >
+              Clear
+            </button>
+          )}
+        </div>
+
+        {history.length === 0 ? (
+          <p className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-3 text-[12px] text-[var(--text-muted)]">
+            No completed runs yet.
+          </p>
+        ) : (
+          <ul className="divide-y divide-[var(--border-hairline)] overflow-hidden rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)]">
+            {history.map((entry, idx) => (
+              <li key={`${entry.timestamp_ms}-${idx}`} className="space-y-1 px-3 py-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="min-w-0 truncate text-[12px] font-medium text-[var(--text-primary)]">
+                    {entry.goal}
+                  </span>
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    <span className="font-mono-code rounded border border-[var(--border-hairline)] px-1.5 py-0 text-[10px] text-[var(--text-secondary)]">
+                      {entry.mode}
+                    </span>
+                    <span
+                      className="font-mono-code rounded px-1.5 py-0 text-[10px]"
+                      style={
+                        entry.status === "done"
+                          ? {
+                              backgroundColor: "rgba(255, 122, 69, 0.14)",
+                              color: "var(--accent-primary)",
+                            }
+                          : entry.status === "failed"
+                            ? {
+                                backgroundColor: "rgba(225, 29, 72, 0.14)",
+                                color: "#fda4af",
+                              }
+                            : {
+                                backgroundColor: "var(--bg-surface)",
+                                color: "var(--text-secondary)",
+                              }
+                      }
+                    >
+                      {entry.status}
+                    </span>
+                  </div>
+                </div>
+                <p className="truncate text-[11px] text-[var(--text-secondary)]">
+                  {entry.summary}
+                </p>
+                <div className="font-mono-code flex flex-wrap items-center gap-2 text-[10px] text-[var(--text-muted)]">
+                  <span>{entry.steps} steps</span>
+                  <span>{entry.total_ms}ms</span>
+                  {entry.provider_model && (
+                    <span className="truncate">{entry.provider_model}</span>
+                  )}
+                </div>
+              </li>
+            ))}
+          </ul>
+        )}
       </section>
     </main>
   );

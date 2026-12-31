@@ -101,11 +101,12 @@ pub struct ModelInfo {
     pub context_window: Option<u64>,
 }
 
-/// Concrete provider, live-selected model ID, and API key for planner calls.
+/// Concrete provider, live-selected model ID, optional vision model ID, and API key for planner calls.
 #[derive(Debug, Clone)]
 pub struct ProviderTarget {
     pub provider: Provider,
     pub model: String,
+    pub vision_model: Option<String>,
     pub api_key: ApiKey,
 }
 
@@ -114,8 +115,30 @@ impl ProviderTarget {
         Self {
             provider,
             model: model.into(),
+            vision_model: None,
             api_key,
         }
+    }
+
+    /// Attach an optional vision model used automatically on turns with a screenshot image.
+    pub fn with_vision_model(mut self, vision_model: Option<String>) -> Self {
+        self.vision_model = vision_model
+            .map(|m| m.trim().to_string())
+            .filter(|m| !m.is_empty());
+        self
+    }
+
+    /// Select the model ID to use for this turn, routing screenshot turns to `vision_model`
+    /// when configured and falling back to `model` otherwise.
+    pub fn model_for_turn(&self, has_image: bool) -> &str {
+        if has_image {
+            if let Some(ref vm) = self.vision_model {
+                if !vm.trim().is_empty() {
+                    return vm.trim();
+                }
+            }
+        }
+        self.model.trim()
     }
 }
 

@@ -1,36 +1,77 @@
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { motion } from "motion/react";
-import { type PointerEvent, useRef, useState } from "react";
-import { MODE_OPTIONS, type Mode, ipc } from "../lib/ipc";
+import { type PointerEvent, useEffect, useRef, useState } from "react";
+import { MODE_OPTIONS, type Mode, type TaskUpdate, ipc } from "../lib/ipc";
 
-export type VoiceOrbState = "idle" | "listening" | "thinking" | "speaking";
+export type VoiceOrbState =
+  | "idle"
+  | "listening"
+  | "thinking"
+  | "waiting_approval"
+  | "paused"
+  | "speaking";
 
 interface VoiceOrbProps {
-  state?: VoiceOrbState;
   mode?: Mode;
+  taskUpdate?: TaskUpdate | null;
 }
 
 const STATE_OPACITY: Record<VoiceOrbState, number> = {
   idle: 0.35,
   listening: 1.0,
   thinking: 0.65,
+  waiting_approval: 0.9,
+  paused: 0.55,
   speaking: 0.85,
 };
 
-const STATE_CAPTION: Record<VoiceOrbState, string> = {
-  idle: "Click to type",
-  listening: "Listening...",
-  thinking: "Thinking...",
-  speaking: "Speaking...",
-};
+function deriveOrbState(taskUpdate: TaskUpdate | null | undefined): VoiceOrbState {
+  if (!taskUpdate) return "idle";
+  if (taskUpdate.paused || taskUpdate.status === "paused") return "paused";
+  if (taskUpdate.status === "thinking") return "thinking";
+  if (taskUpdate.status === "waiting_approval") return "waiting_approval";
+  // done, stopped, failed, and idle all return the orb visuals calmly to idle.
+  return "idle";
+}
 
-export function VoiceOrb({ state = "idle", mode = "DryRun" }: VoiceOrbProps) {
+function deriveCaption(taskUpdate: TaskUpdate | null | undefined): string {
+  if (!taskUpdate || taskUpdate.status === "idle") return "Click to type";
+  if (taskUpdate.status === "stopped") {
+    return taskUpdate.summary || "stopped by user";
+  }
+  if (taskUpdate.status === "done") {
+    return taskUpdate.summary || "Done";
+  }
+  if (taskUpdate.status === "failed") {
+    return taskUpdate.summary || "Task failed";
+  }
+  if (taskUpdate.paused || taskUpdate.status === "paused") {
+    return "Paused · click orb";
+  }
+  if (taskUpdate.status === "waiting_approval") {
+    return taskUpdate.active_step || "Waiting for approval";
+  }
+  return taskUpdate.active_step || "Thinking...";
+}
+
+export function VoiceOrb({ mode = "DryRun", taskUpdate = null }: VoiceOrbProps) {
   const [tilt, setTilt] = useState({ x: 0, y: 0 });
+  const [showPausedActions, setShowPausedActions] = useState(false);
   const dragOrigin = useRef<{ x: number; y: number } | null>(null);
   const dragging = useRef(false);
 
+  const state = deriveOrbState(taskUpdate);
+  const isPaused = state === "paused";
   const accentOpacity = STATE_OPACITY[state];
   const modeMeta = MODE_OPTIONS.find((m) => m.value === mode) ?? MODE_OPTIONS[0];
+  const caption = deriveCaption(taskUpdate);
+  const metrics = taskUpdate?.metrics ?? null;
+
+  useEffect(() => {
+    if (!isPaused) {
+      setShowPausedActions(false);
+    }
+  }, [isPaused]);
 
   function handlePointerDown(e: PointerEvent<HTMLButtonElement>) {
     if (e.button !== 0) return;
@@ -54,7 +95,11 @@ export function VoiceOrb({ state = "idle", mode = "DryRun" }: VoiceOrbProps) {
     }
   }
 
-  function openCommandBarSafe() {
+  function handleOrbClick() {
+    if (isPaused) {
+      setShowPausedActions((prev) => !prev);
+      return;
+    }
     void ipc.toggleCommandBar().catch((err) => {
       console.error("[0VR1D3] open/toggle command bar failed:", err);
     });
@@ -68,7 +113,7 @@ export function VoiceOrb({ state = "idle", mode = "DryRun" }: VoiceOrbProps) {
 
   function handlePointerUp() {
     if (!dragging.current && dragOrigin.current) {
-      openCommandBarSafe();
+      handleOrbClick();
     }
     dragOrigin.current = null;
     dragging.current = false;
@@ -82,7 +127,7 @@ export function VoiceOrb({ state = "idle", mode = "DryRun" }: VoiceOrbProps) {
 
   return (
     <div
-      className="group relative flex h-full w-full flex-col items-center justify-center gap-2 select-none"
+      className="group relative flex h-full w-full flex-col items-center justify-center gap-1.5 px-2 select-none"
       data-state={state}
     >
       {/* Subtle hover-only settings trigger */}
@@ -91,7 +136,7 @@ export function VoiceOrb({ state = "idle", mode = "DryRun" }: VoiceOrbProps) {
         onClick={openSettingsSafe}
         title="Open Settings"
         aria-label="Open Settings"
-        className="absolute top-2.5 right-6 flex h-6 w-6 items-center justify-center rounded-full border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] opacity-0 transition-opacity duration-150 group-hover:opacity-100 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] focus-visible:opacity-100 focus-visible:outline-2 focus-visible:outline-[var(--accent-primary)]"
+        className="absolute top-2 right-5 flex h-6 w-6 items-center justify-center rounded-full border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] opacity-0 transition-opacity duration-150 group-hover:opacity-100 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] focus-visible:opacity-100 focus-visible:outline-2 focus-visible:outline-[var(--accent-primary)]"
       >
         <svg viewBox="0 0 16 16" className="h-3.5 w-3.5" fill="none" stroke="currentColor" strokeWidth="1.4">
           <circle cx="8" cy="8" r="2.2" />
@@ -109,13 +154,13 @@ export function VoiceOrb({ state = "idle", mode = "DryRun" }: VoiceOrbProps) {
         onKeyDown={(e) => {
           if (e.key === "Enter" || e.key === " ") {
             e.preventDefault();
-            openCommandBarSafe();
+            handleOrbClick();
           }
         }}
         animate={{ rotateX: tilt.x, rotateY: tilt.y }}
         transition={{ type: "spring", stiffness: 260, damping: 24 }}
-        aria-label={`0VR1D3 orb (${modeMeta.eyebrow}, ${state}). Click to open Command Bar.`}
-        className="relative flex h-16 w-16 cursor-pointer items-center justify-center rounded-full focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent-primary)]"
+        aria-label={`0VR1D3 orb (${modeMeta.eyebrow}, ${state}). ${isPaused ? "Click for Resume or Stop." : "Click to open Command Bar."}`}
+        className="relative flex h-16 w-16 shrink-0 cursor-pointer items-center justify-center rounded-full focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent-primary)]"
         style={{ perspective: 240 }}
       >
         <svg
@@ -161,6 +206,18 @@ export function VoiceOrb({ state = "idle", mode = "DryRun" }: VoiceOrbProps) {
               className="orb-spin"
               style={{ transformOrigin: "32px 32px" }}
             />
+          ) : state === "paused" ? (
+            <circle
+              cx="32"
+              cy="32"
+              r="30.5"
+              fill="none"
+              stroke="#ff7a45"
+              strokeOpacity={accentOpacity}
+              strokeWidth="1.4"
+              strokeDasharray="6 6"
+              strokeLinecap="round"
+            />
           ) : (
             <circle
               cx="32"
@@ -169,7 +226,7 @@ export function VoiceOrb({ state = "idle", mode = "DryRun" }: VoiceOrbProps) {
               fill="none"
               stroke="#ff7a45"
               strokeOpacity={accentOpacity}
-              strokeWidth={mode === "Drive" ? "1.6" : "1"}
+              strokeWidth={mode === "Drive" || state === "waiting_approval" ? "1.6" : "1"}
             />
           )}
 
@@ -183,20 +240,64 @@ export function VoiceOrb({ state = "idle", mode = "DryRun" }: VoiceOrbProps) {
         </svg>
       </motion.button>
 
-      {/* Compact status pill */}
-      <div className="flex flex-col items-center rounded-full border border-[var(--border-hairline)] bg-[var(--bg-surface)]/95 px-2.5 py-0.5 text-center leading-tight">
-        <span
-          className="font-mono-code text-[10px] font-medium tracking-wider"
-          style={{
-            color: mode === "Drive" ? "var(--accent-primary)" : "var(--text-secondary)",
-          }}
-        >
-          {modeMeta.eyebrow}
-        </span>
-        <span className="text-[11px] text-[var(--text-muted)]">
-          {STATE_CAPTION[state]}
-        </span>
-      </div>
+      {/* Paused quick-actions pill vs live HUD status pill */}
+      {isPaused && showPausedActions ? (
+        <div className="flex items-center gap-1.5 rounded-full border border-[rgba(255,122,69,0.45)] bg-[var(--bg-surface)]/95 px-2 py-1">
+          <button
+            type="button"
+            onClick={() => {
+              setShowPausedActions(false);
+              void ipc.resumeTask();
+            }}
+            className="rounded-full bg-[var(--accent-primary)] px-2.5 py-0.5 text-[10px] font-semibold text-zinc-950 hover:opacity-90"
+          >
+            Resume
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setShowPausedActions(false);
+              void ipc.stopTask();
+            }}
+            className="rounded-full border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2.5 py-0.5 text-[10px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+          >
+            Stop
+          </button>
+        </div>
+      ) : (
+        <div className="flex w-full max-w-[164px] flex-col items-center rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)]/95 px-2.5 py-1 text-center leading-tight">
+          <span
+            className="font-mono-code text-[9px] font-medium tracking-wider"
+            style={{
+              color:
+                mode === "Drive" || state === "waiting_approval"
+                  ? "var(--accent-primary)"
+                  : "var(--text-secondary)",
+            }}
+          >
+            {modeMeta.eyebrow}
+          </span>
+          <span
+            title={caption}
+            className="w-full truncate text-[10px]"
+            style={{
+              color:
+                taskUpdate?.status === "failed"
+                  ? "#fda4af"
+                  : state === "idle"
+                    ? "var(--text-muted)"
+                    : "var(--text-primary)",
+            }}
+          >
+            {caption}
+          </span>
+          {metrics && (
+            <span className="font-mono-code w-full truncate text-[9px] text-[var(--text-muted)]">
+              observe {metrics.observe_ms}ms · llm {metrics.llm_ms}ms
+            </span>
+          )}
+        </div>
+      )}
     </div>
   );
 }

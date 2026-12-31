@@ -15,8 +15,10 @@ use crate::input_math::CaptureMeta;
 use crate::input_math::{SETTLE_MAX_MS, SETTLE_POLL_MS, SETTLE_STABLE_MS};
 use crate::model::{
     format_overlay_label, format_window_list, snapshot_contains_text, snapshot_fingerprint,
-    WindowInfo, GUIDE_WAIT_MAX_MS, POLL_INTERVAL_MS, WAIT_FOR_MAX_SECS,
+    target_closed_snapshot, WindowInfo, GUIDE_WAIT_MAX_MS, POLL_INTERVAL_MS, WAIT_FOR_MAX_SECS,
 };
+#[cfg(windows)]
+use crate::model::{is_browser_app, window_matches_app_query};
 use exec_core::engine::Backend;
 use exec_core::policy::Config as PolicyConfig;
 #[cfg(any(windows, test))]
@@ -90,6 +92,33 @@ pub fn start_input_hooks() -> Result<InputHookHandle, String> {
 pub fn wait_until_start_keys_released() {
     #[cfg(windows)]
     crate::input_drive::wait_start_keys_released();
+}
+
+/// Capture the currently focused external (non-0VR1D3) top-level HWND before showing
+/// `CommandBarWindow` or `SettingsWindow`. Returns `None` if 0VR1D3 itself has focus
+/// or on non-Windows hosts.
+pub fn capture_foreground_external_hwnd() -> Option<isize> {
+    #[cfg(windows)]
+    {
+        crate::uia_worker::capture_foreground_external_hwnd()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// Bring a target HWND to the foreground (no-op error on non-Windows hosts).
+pub fn focus_window_hwnd(hwnd: isize) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        crate::uia_worker::focus_hwnd(hwnd)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = hwnd;
+        Err("focus_window_hwnd is only supported on Windows".into())
+    }
 }
 
 /// Format HWND, PID, Win32 class name, and title for diagnostics (e.g. M4 focus-theft reports).
@@ -414,6 +443,23 @@ impl WindowsBackend {
     }
 
     #[cfg(windows)]
+    fn resolve_target_for_action(&mut self) -> Result<isize, String> {
+        if let Some(prev) = self.target_hwnd {
+            if !crate::uia_worker::is_valid_window_hwnd(prev) {
+                self.target_hwnd = None;
+                self.last_capture = None;
+                return Err(
+                    "target window closed; call list_windows, focus_window, or open_app".into(),
+                );
+            }
+            return Ok(crate::uia_worker::resolve_active_dialog_hwnd(prev));
+        }
+        let hwnd = crate::uia_worker::pick_target_hwnd(None)?;
+        self.target_hwnd = Some(hwnd);
+        Ok(crate::uia_worker::resolve_active_dialog_hwnd(hwnd))
+    }
+
+    #[cfg(windows)]
     fn perform_click(
         &mut self,
         element_id: u32,
@@ -429,11 +475,8 @@ impl WindowsBackend {
         if el.is_password {
             return Outcome::Failed("password field is blocked".into());
         }
-        let hwnd = match crate::uia_worker::pick_target_hwnd(self.target_hwnd) {
-            Ok(h) => {
-                self.target_hwnd = Some(h);
-                h
-            }
+        let hwnd = match self.resolve_target_for_action() {
+            Ok(h) => h,
             Err(e) => return Outcome::Failed(e),
         };
         let before_fp = snapshot_fingerprint(snapshot);
@@ -513,11 +556,8 @@ impl WindowsBackend {
         if el.is_password {
             return Outcome::Failed("password field is blocked".into());
         }
-        let hwnd = match crate::uia_worker::pick_target_hwnd(self.target_hwnd) {
-            Ok(h) => {
-                self.target_hwnd = Some(h);
-                h
-            }
+        let hwnd = match self.resolve_target_for_action() {
+            Ok(h) => h,
             Err(e) => return Outcome::Failed(e),
         };
         let before_fp = snapshot_fingerprint(snapshot);
@@ -573,11 +613,8 @@ impl WindowsBackend {
         let Some(el) = snapshot.element(element_id) else {
             return Outcome::Failed(format!("no element with number {element_id}"));
         };
-        let hwnd = match crate::uia_worker::pick_target_hwnd(self.target_hwnd) {
-            Ok(h) => {
-                self.target_hwnd = Some(h);
-                h
-            }
+        let hwnd = match self.resolve_target_for_action() {
+            Ok(h) => h,
             Err(e) => return Outcome::Failed(e),
         };
         let before_fp = snapshot_fingerprint(snapshot);
@@ -606,11 +643,8 @@ impl WindowsBackend {
         if mode != Mode::Drive {
             return Outcome::Failed("press_keys requires Drive mode".into());
         }
-        let hwnd = match crate::uia_worker::pick_target_hwnd(self.target_hwnd) {
-            Ok(h) => {
-                self.target_hwnd = Some(h);
-                h
-            }
+        let hwnd = match self.resolve_target_for_action() {
+            Ok(h) => h,
             Err(e) => return Outcome::Failed(e),
         };
         match crate::input_drive::press_key_chord(hwnd, keys, cancel) {
@@ -635,13 +669,26 @@ impl WindowsBackend {
             Err(e) => return Outcome::Failed(e),
         };
 
-        let query_lower = launched_name.to_ascii_lowercase();
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
-            if !sleep_interruptible(Duration::from_millis(250), cancel) {
+            if !sleep_interruptible(Duration::from_millis(200), cancel) {
                 return Outcome::Failed("stopped by user".into());
             }
             if let Ok(windows) = crate::uia_worker::enumerate_windows() {
+                // 1) Prefer a newly appeared window matching the launched app name or query.
+                if let Some(new_match) = windows.iter().find(|w| {
+                    !w.own_window
+                        && !crate::model::is_window_blocked(w, &self.policy)
+                        && !before.contains(&w.hwnd)
+                        && (window_matches_app_query(w, &launched_name)
+                            || window_matches_app_query(w, name))
+                }) {
+                    self.target_hwnd = Some(new_match.hwnd);
+                    self.last_capture = None;
+                    let _ = crate::uia_worker::focus_hwnd(new_match.hwnd);
+                    return Outcome::Done(format!("opened {launched_name} ({})", new_match.app));
+                }
+                // 2) Otherwise accept any newly appeared eligible window.
                 if let Some(new_win) = windows.iter().find(|w| {
                     !w.own_window
                         && !crate::model::is_window_blocked(w, &self.policy)
@@ -649,13 +696,15 @@ impl WindowsBackend {
                 }) {
                     self.target_hwnd = Some(new_win.hwnd);
                     self.last_capture = None;
+                    let _ = crate::uia_worker::focus_hwnd(new_win.hwnd);
                     return Outcome::Done(format!("opened {launched_name} ({})", new_win.app));
                 }
+                // 3) If the app reused an existing window, switch target and bring it forward.
                 if let Some(existing) = windows.iter().find(|w| {
                     !w.own_window
                         && !crate::model::is_window_blocked(w, &self.policy)
-                        && (w.title.to_ascii_lowercase().contains(&query_lower)
-                            || w.app.contains(&query_lower))
+                        && (window_matches_app_query(w, &launched_name)
+                            || window_matches_app_query(w, name))
                 }) {
                     self.target_hwnd = Some(existing.hwnd);
                     self.last_capture = None;
@@ -671,20 +720,72 @@ impl WindowsBackend {
     }
 
     #[cfg(windows)]
-    fn perform_open_url(&mut self, url: &str) -> Outcome {
-        match crate::shell_apps::open_http_url(url) {
-            Ok(()) => Outcome::Done(format!("opened URL {url}")),
-            Err(e) => Outcome::Failed(e),
+    fn perform_open_url(&mut self, url: &str, cancel: &AtomicBool) -> Outcome {
+        let before: std::collections::HashSet<isize> = crate::uia_worker::enumerate_windows()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|w| w.hwnd)
+            .collect();
+        let before_fg = crate::uia_worker::capture_foreground_external_hwnd();
+
+        if let Err(e) = crate::shell_apps::open_http_url(url) {
+            return Outcome::Failed(e);
         }
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut last_windows = Vec::new();
+        while Instant::now() < deadline {
+            if !sleep_interruptible(Duration::from_millis(200), cancel) {
+                return Outcome::Failed("stopped by user".into());
+            }
+            if let Ok(windows) = crate::uia_worker::enumerate_windows() {
+                // 1) Prefer a newly opened browser window.
+                if let Some(new_browser) = windows.iter().find(|w| {
+                    !w.own_window
+                        && !crate::model::is_window_blocked(w, &self.policy)
+                        && !before.contains(&w.hwnd)
+                        && is_browser_app(&w.app)
+                }) {
+                    self.target_hwnd = Some(new_browser.hwnd);
+                    self.last_capture = None;
+                    let _ = crate::uia_worker::focus_hwnd(new_browser.hwnd);
+                    return Outcome::Done(format!("opened URL {url} in {}", new_browser.app));
+                }
+                // 2) Or the foreground window switched to a browser (reused tab/window).
+                if let Some(fg) = crate::uia_worker::capture_foreground_external_hwnd() {
+                    if Some(fg) != before_fg {
+                        let info = crate::uia_worker::window_info_for_hwnd(fg, 1);
+                        if !info.own_window
+                            && !crate::model::is_window_blocked(&info, &self.policy)
+                            && is_browser_app(&info.app)
+                        {
+                            self.target_hwnd = Some(fg);
+                            self.last_capture = None;
+                            return Outcome::Done(format!("opened URL {url} in {}", info.app));
+                        }
+                    }
+                }
+                last_windows = windows;
+            }
+        }
+        // 3) Fallback: switch to any already-open browser window.
+        if let Some(browser) = last_windows.iter().find(|w| {
+            !w.own_window
+                && !crate::model::is_window_blocked(w, &self.policy)
+                && is_browser_app(&w.app)
+        }) {
+            self.target_hwnd = Some(browser.hwnd);
+            self.last_capture = None;
+            let _ = crate::uia_worker::focus_hwnd(browser.hwnd);
+            return Outcome::Done(format!("opened URL {url} in {}", browser.app));
+        }
+        Outcome::Done(format!("opened URL {url}"))
     }
 
     #[cfg(windows)]
     fn perform_screenshot(&mut self) -> Outcome {
-        let hwnd = match crate::uia_worker::pick_target_hwnd(self.target_hwnd) {
-            Ok(h) => {
-                self.target_hwnd = Some(h);
-                h
-            }
+        let hwnd = match self.resolve_target_for_action() {
+            Ok(h) => h,
             Err(e) => return Outcome::Failed(e),
         };
         let info = crate::uia_worker::window_info_for_hwnd(hwnd, 1);
@@ -719,11 +820,8 @@ impl WindowsBackend {
             Ok(pt) => pt,
             Err(e) => return Outcome::Failed(e),
         };
-        let hwnd = match crate::uia_worker::pick_target_hwnd(self.target_hwnd) {
-            Ok(h) => {
-                self.target_hwnd = Some(h);
-                h
-            }
+        let hwnd = match self.resolve_target_for_action() {
+            Ok(h) => h,
             Err(e) => return Outcome::Failed(e),
         };
         if let Err(e) = crate::input_drive::ensure_foreground_target(hwnd) {
@@ -764,12 +862,30 @@ impl Backend for WindowsBackend {
     fn observe(&mut self) -> Result<Snapshot, String> {
         #[cfg(windows)]
         {
-            let hwnd = crate::uia_worker::pick_target_hwnd(self.target_hwnd)?;
-            self.target_hwnd = Some(hwnd);
-            self.uia.observe(hwnd, &self.policy)
+            if let Some(prev) = self.target_hwnd {
+                if !crate::uia_worker::is_valid_window_hwnd(prev) {
+                    // Graceful target recovery: clear closed handle and let the planner
+                    // call list_windows / focus_window / open_app instead of crashing.
+                    self.target_hwnd = None;
+                    self.last_capture = None;
+                    return Ok(target_closed_snapshot());
+                }
+                let active = crate::uia_worker::resolve_active_dialog_hwnd(prev);
+                return self.uia.observe(active, &self.policy);
+            }
+            match crate::uia_worker::pick_target_hwnd(None) {
+                Ok(hwnd) => {
+                    self.target_hwnd = Some(hwnd);
+                    let active = crate::uia_worker::resolve_active_dialog_hwnd(hwnd);
+                    self.uia.observe(active, &self.policy)
+                }
+                Err(e) if e.contains("no eligible target window") => Ok(target_closed_snapshot()),
+                Err(e) => Err(e),
+            }
         }
         #[cfg(not(windows))]
         {
+            let _ = target_closed_snapshot();
             Err("UIA observe() is only supported on Windows".into())
         }
     }
@@ -810,7 +926,7 @@ impl Backend for WindowsBackend {
             #[cfg(windows)]
             Action::OpenApp { name } => self.perform_open_app(name, cancel),
             #[cfg(windows)]
-            Action::OpenUrl { url } => self.perform_open_url(url),
+            Action::OpenUrl { url } => self.perform_open_url(url, cancel),
             #[cfg(windows)]
             Action::Screenshot => self.perform_screenshot(),
             #[cfg(windows)]

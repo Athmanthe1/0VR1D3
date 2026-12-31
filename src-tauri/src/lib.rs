@@ -5,13 +5,18 @@
 //! in `SecretStore` (Windows Credential Manager on Windows, session memory on Linux)
 //! and are never returned to the frontend.
 
+mod ask_channel;
+mod history;
+
+use ask_channel::{AskManager, AskPayload, ASK_TIMEOUT_SECS};
 use exec_core::engine::{self, Human, StepMetrics, TaskResult};
 use exec_core::policy::Config as PolicyConfig;
 use exec_core::types::Mode;
+use history::{now_epoch_ms, HistoryEntry, HistoryStore};
 use planner::{ApiKey, Connector, ModelInfo, MultiProviderPlanner, Provider, ProviderTarget};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -32,6 +37,7 @@ pub const SETTINGS_LABEL: &str = "SettingsWindow";
 pub const APPROVAL_CARD_LABEL: &str = "ApprovalCardWindow";
 const STATE_EVENT: &str = "ovr1d3://state";
 const TASK_EVENT: &str = "ovr1d3://task";
+const ASK_EVENT: &str = "ovr1d3://ask";
 const APPROVAL_WARNING_EVENT: &str = "ovr1d3://approval-warning";
 
 const COMMAND_BAR_WIDTH: f64 = 580.0;
@@ -69,10 +75,11 @@ impl Default for SessionPrefs {
     }
 }
 
-/// Live status event emitted to `CommandBarWindow` during task execution.
+/// Live status event emitted to `OrbWindow` and `CommandBarWindow` during task execution.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskUpdate {
-    pub status: String, // "running" | "done" | "stopped" | "failed"
+    /// One of: "idle" | "thinking" | "waiting_approval" | "paused" | "done" | "stopped" | "failed"
+    pub status: String,
     pub mode: Mode,
     pub previous_step: Option<String>,
     pub active_step: String,
@@ -112,6 +119,9 @@ pub struct AppState {
     connector: Connector,
     prefs: Mutex<SessionPrefs>,
     task_running: Arc<AtomicBool>,
+    last_external_hwnd: AtomicIsize,
+    asks: Arc<AskManager>,
+    history: Arc<HistoryStore>,
     pending_approval: Arc<Mutex<Option<PendingApproval>>>,
     next_approval_token: Arc<AtomicU64>,
     _input_hooks: Option<InputHookHandle>,
@@ -133,10 +143,21 @@ impl AppState {
             connector,
             prefs: Mutex::new(SessionPrefs::default()),
             task_running: Arc::new(AtomicBool::new(false)),
+            last_external_hwnd: AtomicIsize::new(0),
+            asks: Arc::new(AskManager::new()),
+            history: Arc::new(HistoryStore::default_store()),
             pending_approval: Arc::new(Mutex::new(None)),
             next_approval_token: Arc::new(AtomicU64::new(1)),
             _input_hooks: input_hooks,
         })
+    }
+
+    /// Record the currently focused non-0VR1D3 window before showing our own windows.
+    /// Never overwrites a previously saved external handle with 0VR1D3 itself.
+    fn capture_external_hwnd(&self) {
+        if let Some(hwnd) = windows_backend::capture_foreground_external_hwnd() {
+            self.last_external_hwnd.store(hwnd, Ordering::SeqCst);
+        }
     }
 
     fn snapshot(&self) -> Result<AppConfigSnapshot, String> {
@@ -494,12 +515,32 @@ fn compute_approve_button_screen_rect(
     })
 }
 
+fn hide_command_bar(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window(COMMAND_BAR_LABEL) {
+        if let Err(err) = win.hide() {
+            eprintln!("[0VR1D3] hide() failed for {COMMAND_BAR_LABEL}: {err}");
+        }
+    }
+}
+
+fn show_command_bar_for_ask(app: &AppHandle) {
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        if let Err(err) = ensure_command_bar(&handle) {
+            eprintln!("[0VR1D3] failed to show CommandBarWindow for ask_user: {err}");
+        }
+    });
+}
+
 struct TauriHuman {
     app: AppHandle,
     mode: Mode,
     previous_step: Option<String>,
     active_step: String,
     last_metrics: Option<StepMetrics>,
+    steps: usize,
+    last_attempt_summary: Option<String>,
+    asks: Arc<AskManager>,
     pending_approval: Arc<Mutex<Option<PendingApproval>>>,
     next_approval_token: Arc<AtomicU64>,
 }
@@ -508,6 +549,7 @@ impl TauriHuman {
     fn new(
         app: AppHandle,
         mode: Mode,
+        asks: Arc<AskManager>,
         pending_approval: Arc<Mutex<Option<PendingApproval>>>,
         next_approval_token: Arc<AtomicU64>,
     ) -> Self {
@@ -517,6 +559,9 @@ impl TauriHuman {
             previous_step: None,
             active_step: "Reading active window...".into(),
             last_metrics: None,
+            steps: 0,
+            last_attempt_summary: None,
+            asks,
             pending_approval,
             next_approval_token,
         }
@@ -558,8 +603,8 @@ impl Human for TauriHuman {
         }
 
         self.previous_step = Some(self.active_step.clone());
-        self.active_step = format!("Waiting for physical approval: {what}");
-        self.emit("running", why, false);
+        self.active_step = format!("Approval needed: {what}");
+        self.emit("waiting_approval", why, false);
 
         global_safety().set_approval_active(true);
 
@@ -600,38 +645,66 @@ impl Human for TauriHuman {
             }
         }
         close_approval_card_async(&self.app);
+        if decision && !global_safety().is_cancelled() {
+            self.emit("thinking", "Approved — executing action", false);
+        }
         decision
     }
 
     fn ask(&mut self, question: &str) -> Option<String> {
+        let timeout = Duration::from_secs(ASK_TIMEOUT_SECS);
+        let (payload, rx) = match self.asks.begin(question, timeout) {
+            Ok(pair) => pair,
+            Err(err) => {
+                eprintln!("[0VR1D3] ask_user setup failed: {err}");
+                return None;
+            }
+        };
+        let token = payload.token;
+
         self.previous_step = Some(self.active_step.clone());
         self.active_step = question.to_string();
-        self.emit("running", "User reply required", false);
-        None
+        self.emit("waiting_approval", "Waiting for your reply", false);
+        let _ = self.app.emit(ASK_EVENT, Some(payload));
+        show_command_bar_for_ask(&self.app);
+
+        let reply = self
+            .asks
+            .wait_for_answer(token, rx, global_safety().cancel_flag(), timeout);
+
+        let _ = self.app.emit(ASK_EVENT, Option::<AskPayload>::None);
+        if reply.is_some() && !global_safety().is_cancelled() {
+            self.emit("thinking", "Reply received — continuing", false);
+        }
+        reply
     }
 
     fn notify(&mut self, line: &str) {
         self.previous_step = Some(self.active_step.clone());
         self.active_step = line.to_string();
-        self.emit("running", "", false);
+        self.emit("thinking", "", false);
     }
 
     fn wait_while_paused(&mut self) {
         if !global_safety().is_paused() {
             return;
         }
-        self.emit("running", "Paused — physical input detected", true);
+        self.emit("paused", "Paused — physical input detected", true);
         while global_safety().is_paused() && !global_safety().is_cancelled() {
             thread::sleep(Duration::from_millis(50));
         }
         if !global_safety().is_cancelled() {
-            self.emit("running", "Resumed", false);
+            self.emit("thinking", "Resumed", false);
         }
     }
 
     fn on_step_metrics(&mut self, metrics: StepMetrics) {
+        self.steps = metrics.step;
+        if let Some(ref attempt) = metrics.attempt_summary {
+            self.last_attempt_summary = Some(attempt.clone());
+        }
         self.last_metrics = Some(metrics);
-        self.emit("running", "", false);
+        self.emit("thinking", "", false);
     }
 }
 
@@ -646,9 +719,9 @@ fn start_task(
     if trimmed.is_empty() {
         return Err("Enter a goal before starting.".into());
     }
-    // Step 6 enables all four modes (DryRun, Guide, Background, Drive); safety gates stay in Rust.
+    // Step 7 keeps all four modes wired through exec-core safety gates and real multi-provider planning.
 
-    let (primary_provider, primary_model, backup_target) = {
+    let (primary_provider, primary_model, primary_vision, backup_info) = {
         let prefs = state
             .prefs
             .lock()
@@ -664,20 +737,35 @@ fn start_task(
                 "No planner model selected. Refresh models in Settings and pick one.".into(),
             );
         }
+        let vision = prefs.vision_models.get(&provider).cloned();
         let backup = Provider::ALL
             .iter()
             .copied()
             .find(|&p| p != provider)
             .and_then(|bp| {
                 let bm = prefs.planner_models.get(&bp)?.clone();
+                let bv = prefs.vision_models.get(&bp).cloned();
                 let bk = state.read_key(bp).ok()?;
-                Some(ProviderTarget::new(bp, bm, bk))
+                Some((bp, bm, bv, bk))
             });
-        (provider, model, backup)
+        (provider, model, vision, backup)
     };
 
     let primary_key = state.read_key(primary_provider)?;
-    let primary_target = ProviderTarget::new(primary_provider, primary_model, primary_key);
+    let primary_label = format!("{}/{}", primary_provider.as_str(), primary_model);
+    let primary_target = ProviderTarget::new(primary_provider, primary_model, primary_key)
+        .with_vision_model(primary_vision);
+
+    let backup_target =
+        backup_info.map(|(bp, bm, bv, bk)| ProviderTarget::new(bp, bm, bk).with_vision_model(bv));
+
+    // Read raw secret values strictly to scrub accidental echoes before writing history.jsonl.
+    let mut secret_scrub_bufs = Vec::new();
+    for &provider in Provider::ALL {
+        if let Ok(Some(sec)) = state.secrets.get(provider.as_str()) {
+            secret_scrub_bufs.push(sec);
+        }
+    }
 
     if state
         .task_running
@@ -687,9 +775,20 @@ fn start_task(
         return Err("A task is already running. Press Stop first.".into());
     }
 
+    // Grab the pre-CommandBar external HWND before hiding CommandBarWindow.
+    let saved_external_hwnd = state.last_external_hwnd.load(Ordering::SeqCst);
+
+    // Hide CommandBarWindow before acting modes start so it never causes "covered" hit-tests.
+    // Keep it visible for DryRun so the user immediately reads the dry-run answer.
+    if mode != Mode::DryRun {
+        hide_command_bar(&app);
+    }
+
     // Clear cancel and arm task state inside the engine thread after any start Enter/modifier
     // keys are released so launching a Drive run never immediately pauses on trailing key-up.
     let running = Arc::clone(&state.task_running);
+    let asks = Arc::clone(&state.asks);
+    let history = Arc::clone(&state.history);
     let pending_approval = Arc::clone(&state.pending_approval);
     let next_approval_token = Arc::clone(&state.next_approval_token);
     // Reuse the shared reqwest::Client / TLS connection pool across commands.
@@ -699,26 +798,63 @@ fn start_task(
         .name("ovr1d3-engine".into())
         .spawn(move || {
             let _running_guard = RunningGuard(running);
+            let task_start = Instant::now();
             if mode == Mode::Drive {
                 windows_backend::wait_until_start_keys_released();
             }
+            if mode != Mode::DryRun {
+                thread::sleep(Duration::from_millis(80));
+            }
             global_safety().start_new_task(mode == Mode::Drive);
-            let mut human =
-                TauriHuman::new(app.clone(), mode, pending_approval, next_approval_token);
-            human.emit("running", &format!("Starting {mode:?} task..."), false);
+            let mut human = TauriHuman::new(
+                app.clone(),
+                mode,
+                Arc::clone(&asks),
+                pending_approval,
+                next_approval_token,
+            );
+            human.emit("thinking", &format!("Starting {mode:?} task..."), false);
 
             let mut planner =
                 match MultiProviderPlanner::new(connector, primary_target, backup_target) {
                     Ok(p) => p,
                     Err(e) => {
+                        let reason = e.to_string();
                         human.active_step = "Planner runtime failed".into();
-                        human.emit("failed", &e.to_string(), false);
+                        human.emit("failed", &reason, false);
+                        let cfg = PolicyConfig::default();
+                        let secret_refs: Vec<&str> =
+                            secret_scrub_bufs.iter().map(|z| z.as_str()).collect();
+                        let _ = history.append_sanitized(
+                            &HistoryEntry {
+                                timestamp_ms: now_epoch_ms(),
+                                goal: trimmed,
+                                mode,
+                                status: "failed".into(),
+                                summary: reason,
+                                steps: 0,
+                                total_ms: task_start.elapsed().as_millis() as u64,
+                                provider_model: Some(primary_label),
+                            },
+                            &secret_refs,
+                            &cfg,
+                        );
                         return;
                     }
                 };
 
             let mut backend = WindowsBackend::new();
-            let _ = backend.capture_target_window();
+            if saved_external_hwnd != 0 {
+                backend.set_target_hwnd(saved_external_hwnd);
+                // Restore foreground to the external target in Drive/Guide only.
+                // NEVER steal focus in Background mode.
+                if matches!(mode, Mode::Drive | Mode::Guide) {
+                    let _ = windows_backend::focus_window_hwnd(saved_external_hwnd);
+                    thread::sleep(Duration::from_millis(60));
+                }
+            } else {
+                let _ = backend.capture_target_window();
+            }
             let cfg = PolicyConfig::default();
 
             let result = engine::run(
@@ -731,17 +867,29 @@ fn start_task(
                 global_safety().cancel_flag(),
             );
             backend.hide_overlay();
+            asks.cancel_active();
+            let _ = app.emit(ASK_EVENT, Option::<AskPayload>::None);
 
-            match result {
-                TaskResult::Done(summary) => {
-                    human.emit("done", &summary, false);
-                }
-                TaskResult::Stopped(reason) => {
-                    human.emit("stopped", &reason, false);
-                }
-                TaskResult::Failed(reason) => {
-                    human.emit("failed", &reason, false);
-                }
+            let (status, summary) = match result {
+                TaskResult::Done(s) => ("done", s),
+                TaskResult::Stopped(r) => ("stopped", r),
+                TaskResult::Failed(r) => ("failed", r),
+            };
+            human.emit(status, &summary, false);
+
+            let secret_refs: Vec<&str> = secret_scrub_bufs.iter().map(|z| z.as_str()).collect();
+            let entry = HistoryEntry {
+                timestamp_ms: now_epoch_ms(),
+                goal: trimmed,
+                mode,
+                status: status.to_string(),
+                summary,
+                steps: human.steps,
+                total_ms: task_start.elapsed().as_millis() as u64,
+                provider_model: human.last_attempt_summary.clone().or(Some(primary_label)),
+            };
+            if let Err(err) = history.append_sanitized(&entry, &secret_refs, &cfg) {
+                eprintln!("[0VR1D3] warning: failed to save task history: {err}");
             }
         });
 
@@ -755,13 +903,52 @@ fn start_task(
 }
 
 #[tauri::command]
-fn stop_task() {
+fn stop_task(app: AppHandle, state: State<'_, AppState>) {
     global_safety().request_cancel(monotonic_ms());
+    state.asks.cancel_active();
+    let mode = state.prefs.lock().map(|p| p.mode).unwrap_or(Mode::DryRun);
+    let _ = app.emit(ASK_EVENT, Option::<AskPayload>::None);
+    let _ = app.emit(
+        TASK_EVENT,
+        TaskUpdate {
+            status: "stopped".into(),
+            mode,
+            previous_step: None,
+            active_step: "stopped by user".into(),
+            summary: "stopped by user".into(),
+            metrics: None,
+            paused: false,
+        },
+    );
 }
 
 #[tauri::command]
 fn resume_task() {
     global_safety().resume();
+}
+
+#[tauri::command]
+fn get_pending_ask(state: State<'_, AppState>) -> Result<Option<AskPayload>, String> {
+    state.asks.pending()
+}
+
+#[tauri::command]
+fn submit_ask_reply(
+    state: State<'_, AppState>,
+    token: u64,
+    reply: Option<String>,
+) -> Result<(), String> {
+    state.asks.respond(token, reply)
+}
+
+#[tauri::command]
+fn get_task_history(state: State<'_, AppState>) -> Result<Vec<HistoryEntry>, String> {
+    state.history.load_recent(Some(50))
+}
+
+#[tauri::command]
+fn clear_task_history(state: State<'_, AppState>) -> Result<(), String> {
+    state.history.clear()
 }
 
 #[tauri::command]
@@ -908,20 +1095,27 @@ fn ensure_settings(app: &AppHandle) -> Result<(), String> {
 
 /// Async command avoids Windows WebView2 deadlocks when building a window from an IPC call.
 #[tauri::command]
-async fn open_command_bar(app: AppHandle) -> Result<(), String> {
+async fn open_command_bar(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    state.capture_external_hwnd();
     ensure_command_bar(&app)
 }
 
 #[tauri::command]
-async fn toggle_command_bar(app: AppHandle) -> Result<(), String> {
+async fn toggle_command_bar(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     if let Some(win) = app.get_webview_window(COMMAND_BAR_LABEL) {
-        win.close().map_err(|e| {
-            let msg = format!("failed to close command bar: {e}");
-            eprintln!("[0VR1D3] {msg}");
-            msg
-        })?;
+        if win.is_visible().unwrap_or(true) {
+            win.close().map_err(|e| {
+                let msg = format!("failed to close command bar: {e}");
+                eprintln!("[0VR1D3] {msg}");
+                msg
+            })?;
+            return Ok(());
+        }
+        state.capture_external_hwnd();
+        focus_existing_window(&win);
         return Ok(());
     }
+    state.capture_external_hwnd();
     ensure_command_bar(&app)
 }
 
@@ -953,7 +1147,8 @@ async fn resize_command_bar(app: AppHandle, height: f64) -> Result<(), String> {
 
 /// Async command avoids Windows WebView2 deadlocks when building a window from an IPC call.
 #[tauri::command]
-async fn open_settings(app: AppHandle) -> Result<(), String> {
+async fn open_settings(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    state.capture_external_hwnd();
     ensure_settings(&app)
 }
 
@@ -990,8 +1185,19 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
                 "toggle_bar" => {
                     tauri::async_runtime::spawn(async move {
                         let res = if let Some(win) = handle.get_webview_window(COMMAND_BAR_LABEL) {
-                            win.close().map_err(|e| e.to_string())
+                            if win.is_visible().unwrap_or(true) {
+                                win.close().map_err(|e| e.to_string())
+                            } else {
+                                if let Some(state) = handle.try_state::<AppState>() {
+                                    state.capture_external_hwnd();
+                                }
+                                focus_existing_window(&win);
+                                Ok(())
+                            }
                         } else {
+                            if let Some(state) = handle.try_state::<AppState>() {
+                                state.capture_external_hwnd();
+                            }
                             ensure_command_bar(&handle)
                         };
                         if let Err(err) = res {
@@ -1001,6 +1207,9 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
                 }
                 "open_settings" => {
                     tauri::async_runtime::spawn(async move {
+                        if let Some(state) = handle.try_state::<AppState>() {
+                            state.capture_external_hwnd();
+                        }
                         if let Err(err) = ensure_settings(&handle) {
                             eprintln!("[0VR1D3] tray open_settings failed: {err}");
                         }
@@ -1057,6 +1266,10 @@ pub fn run() {
             start_task,
             stop_task,
             resume_task,
+            get_pending_ask,
+            submit_ask_reply,
+            get_task_history,
+            clear_task_history,
             get_pending_approval,
             submit_approval,
             open_command_bar,
